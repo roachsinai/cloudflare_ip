@@ -1,0 +1,18 @@
+# 真实配置（含订阅地址与密钥，用 .env.example 作模板）
+.env
+
+# 运行时产物（优选结果、状态、日志、pid）
+optimal_ip/
+
+# cfst 第三方二进制（用 install-cfst.sh 按平台下载）
+cfst/
+
+# 打包产物
+*.tar.gz
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store

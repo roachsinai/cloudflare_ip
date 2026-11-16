@@ -1,1 +1,157 @@
-# cloudflare_ip
+# Cloudflare 优选 IP 订阅服务
+
+本地常驻小服务：定时用 [cfst (CloudflareSpeedTest)](https://github.com/XIU2/CloudflareSpeedTest)
+测速选出最快的 Cloudflare IP，并把 Clash 订阅里的节点 IP **实时替换**成优选 IP。
+
+真实订阅地址只保存在 `.env`（不入库），服务只监听 `127.0.0.1`，不对外暴露。
+
+## 快速开始
+
+```bash
+# 1. 准备配置（复制模板并填入你的 sub_url）
+cp .env.example .env
+
+# 2. 下载当前平台的 cfst 二进制（约 8MB，来自 XIU2/CloudflareSpeedTest releases）
+./install-cfst.sh
+
+# 3. 启动
+./start.sh
+```
+
+然后在 **Clash Verge** 里把订阅地址换成：
+
+```
+http://127.0.0.1:9986/sub
+```
+
+完成。之后：
+
+- Verge 里每次刷新/更新订阅，拿到的配置中节点 IP 已是**最近一轮测速**的优选 IP
+  （端口、uuid、sni、host、path 等全部保持原样，只换 IP）；
+- 每次刷新同时会在后台**触发下一轮测速**（默认 5 分钟冷却，防止频繁刷新重复测速）；
+- 即使 Verge 不刷新，服务也会**每 30 分钟自动测速**一次。
+
+依赖：Python 3（仅标准库，零第三方包）+ curl（下载 cfst 用）。
+
+## 工作机制
+
+```
+Clash Verge ──GET /sub──▶ server.py（127.0.0.1:9986）
+                            │ 1. 拉 .env 里的真实订阅（60s 缓存）
+                            │ 2. 把节点原 IP 替换成当前优选 IP
+                            │ 3. 返回给 Verge（透传流量/文件名等响应头）
+                            │ 4. 顺手触发下一轮测速（冷却 5 分钟）
+                            ▼
+                cfst（每 30 分钟或按需）──▶ optimal_ip/result.csv
+                            │ 取下载速度最快的 IP
+                            ▼
+                optimal_ip/best_ip.txt + state.json
+```
+
+- cfst 用**节点同款端口**测速（`-tp`，默认自动取订阅节点端口），比 443 更贴近真实链路；
+- 上游订阅拉取有三种方式，按序自动回退并记住上次成功的方式：
+  **优选 IP + SNI 直连 CF 边缘**（默认）→ DNS 直连 → 本地代理（`.env` 配置
+  `upstream_proxy` 后启用）。订阅域名本身托管在 Cloudflare 上、直连其非标端口
+  会被阻断时，第一种方式依然可用——和 vless 节点的优选原理相同，
+  不依赖 DNS 和 Clash 是否在运行；
+- IP 段列表每天自动从 [cloudflare.com/ips-v4](https://www.cloudflare.com/ips-v4) 更新一次，
+  失败则回退用 cfst 自带的 ip.txt；
+- 测速失败时保留上一轮优选 IP，订阅不受影响；
+- 首次启动若还没有优选结果，`/sub` 直接透传原始订阅（原 IP 仍可用）。
+
+## HTTP 端点
+
+| 端点 | 说明 |
+|---|---|
+| `GET /sub` | 给 Clash Verge 用的新订阅地址 |
+| `GET /status` | JSON：当前优选 IP、上轮/下轮测速时间、是否正在测速、端点列表等 |
+| `GET /ip` | 浏览器查看当前轮次 IP 排序表（`?format=json` 取 JSON） |
+| `GET /best` | 纯文本当前优选 IP |
+| `GET /result.csv` | 最近一轮完整测速结果 |
+| `GET /refresh` | 手动强制触发一轮测速（忽略冷却时间） |
+
+## 配置（.env）
+
+复制 `.env.example` 为 `.env` 后按需修改：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `sub_url` | 必填 | 真实订阅地址（含密钥，勿提交） |
+| `host` / `port` | `127.0.0.1` / `9986` | 本地服务监听地址（改 host 前注意安全） |
+| `interval_minutes` | `30` | 定时测速间隔 |
+| `trigger_cooldown_seconds` | `300` | Verge 刷新触发测速的冷却时间 |
+| `test_port` | 节点端口 | cfst 测速端口（留空自动取节点端口；可改 `443`） |
+| `cfst_extra_args` | 空 | 附加 cfst 参数，如 `-dn 5 -dt 5 -t 2` |
+| `upstream_cache_seconds` | `60` | 上游订阅缓存秒数 |
+| `profile_update_hours` | `1` | 返回给 Verge 的自动更新间隔（小时，覆盖上游的 24h），`0` 禁用 |
+| `upstream_proxy` | 空 | 可选本地代理（如 `http://127.0.0.1:7897`），前两种拉取方式都失败时使用 |
+| `original_ip` | 自动解析 | 要被替换的原始 IP（默认从 sub_url 解析） |
+
+改完 `.env` 后 `./stop.sh && ./start.sh` 生效。
+
+## 常驻 / 开机自启（macOS launchd）
+
+用 `start.sh` 启动的服务在重启电脑后不会自动运行。如果想开机自启：
+
+```bash
+# 先停掉 start.sh 启动的实例，避免端口冲突
+./stop.sh
+
+# 安装 LaunchAgent（登录后自动启动，崩溃自动拉起）
+cp com.gfw.optimal-sub.plist ~/Library/LaunchAgents/
+launchctl load ~/Library/LaunchAgents/com.gfw.optimal-sub.plist
+```
+
+> plist 内的路径按 `/Users/tal/code/repos/cloudflare_ip` 写死，
+> 仓库放在其他位置时需同步修改其中的 4 处路径。
+> launchd 与 `start.sh` 二选一，同时用会抢 9986 端口。
+
+卸载：
+
+```bash
+launchctl unload ~/Library/LaunchAgents/com.gfw.optimal-sub.plist
+rm ~/Library/LaunchAgents/com.gfw.optimal-sub.plist
+```
+
+## 在 Linux 服务器上运行
+
+`server.py` 会自动按平台选择二进制目录（`cfst_linux_amd64` 等）：
+
+```bash
+cp .env.example .env       # 填入 sub_url
+./install-cfst.sh          # 下载 Linux 版 cfst
+./start.sh
+```
+
+- 订阅地址同样是 `http://127.0.0.1:9986/sub`（默认只监听本机回环；如需给其他设备用，
+  改 `.env` 的 `host=0.0.0.0`，**切勿暴露到公网**——它会返回你的完整订阅配置）；
+- 开机自启请自行配置 systemd（launchd 的 plist 仅适用于 macOS）。
+
+## 日志与排查
+
+- 服务日志：`optimal_ip/server.log`
+- 每轮测速摘要：`optimal_ip/cfst.log`
+- 状态速查：`curl http://127.0.0.1:9986/status`
+
+常见问题：
+
+- **Verge 更新订阅失败 / 连接被拒**：服务没在运行，`./start.sh` 或安装 launchd。
+- **`/status` 里 `last_error` 非空**：看 `optimal_ip/cfst.log`；cfst 失败会保留旧 IP。
+- **上游订阅获取失败（502）**：服务会依次尝试 优选IP直连 / DNS 直连 / 本地代理
+  三种方式。都失败时检查 `.env` 里 `sub_url` 是否有效、网络是否通；也可以配置
+  `upstream_proxy`（如 Clash 的混合端口 `http://127.0.0.1:7897`）走本地代理拉取。
+- **流量消耗**：每轮 cfst 下载测速约消耗几百 MB 流量（10 个 IP × 10 秒）。
+  想省流量可在 `.env` 里设 `cfst_extra_args=-dn 5 -dt 5`，或调大 `interval_minutes`。
+
+## 文件结构
+
+```
+server.py                      服务主程序（纯 Python 标准库，零依赖）
+start.sh / stop.sh             启动 / 停止
+install-cfst.sh                按平台下载 cfst 二进制（v2.3.5）
+.env.example                   配置模板（复制为 .env 使用）
+com.gfw.optimal-sub.plist      macOS launchd 开机自启配置
+.env                           真实订阅地址 + 服务配置（gitignore，勿外传）
+cfst/                          cfst 二进制目录（install-cfst.sh 下载，gitignore）
+optimal_ip/                    运行产物：best_ip.txt / state.json / result.csv / 日志（gitignore）
+```
