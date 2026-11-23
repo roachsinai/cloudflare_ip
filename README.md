@@ -127,6 +127,49 @@ cp .env.example .env       # 填入 sub_url
   改 `.env` 的 `host=0.0.0.0`，**切勿暴露到公网**——它会返回你的完整订阅配置）；
 - 开机自启请自行配置 systemd（launchd 的 plist 仅适用于 macOS）。
 
+## 在 Windows 上运行
+
+Windows 使用 PowerShell 脚本（`install-cfst.ps1` / `start.ps1` / `stop.ps1`），与 bash 版逻辑一致：
+
+```powershell
+Copy-Item .env.example .env    # 填入 sub_url
+powershell -ExecutionPolicy Bypass -File .\install-cfst.ps1 -Proxy http://127.0.0.1:7890
+powershell -ExecutionPolicy Bypass -File .\start.ps1
+```
+
+- 订阅地址同样是 `http://127.0.0.1:9986/sub`（默认只监听回环，勿改 `host` 对外暴露）；
+- `start.ps1` 按以下顺序选择解释器：环境变量 `OPTSUB_PYTHON` → `.env` 的 `python_exe`
+  → 仓库内 `.venv\Scripts\python.exe` → PATH 上的 `python`，支持 pyenv-win-venv 等虚拟环境
+  （虚拟环境启动器会被自动转为基础解释器直接运行，避免双层进程）；
+- `stop.ps1` 优先按 PID 文件清理进程树，并按端口/命令行兜底，确保 cfst 子进程一并结束；
+- 开机自启（登录后 30 秒，幂等，服务已在运行时自动跳过）：
+
+  ```powershell
+  $action  = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    -Argument '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<仓库路径>\start.ps1"'
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+  $trigger.Delay = 'PT30S'
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+  Register-ScheduledTask -TaskName 'OptimalSubService' -Action $action -Trigger $trigger -Settings $settings
+  # 移除：Unregister-ScheduledTask -TaskName 'OptimalSubService' -Confirm:$false
+  ```
+
+Windows 适配已内置在 `server.py`，无需额外配置：
+
+- cfst 二进制自动识别 `cfst.exe`（`cfst_windows_amd64` 等目录）；
+- cfst 输出写入 `optimal_ip/cfst_console.log`：无控制台时输出到 DEVNULL 会让 cfst
+  直接退出，接管道又会因进度条写满缓冲而卡死，落盘是唯一稳妥方式；
+- 以结果文件（`result.csv`）判定测速成功——cfst 结束时会等待回车，退出码不可靠；
+- 测速子进程不继承 `HTTP(S)_PROXY` 等代理变量，避免系统代理（如 Clash）污染测速数据；
+- cfst 进程用 Job Object 托管，服务意外退出时由系统连带清理；
+- **测速永远直连，三层保障**：
+  1. cfst 子进程环境剥离 `HTTP(S)_PROXY/ALL_PROXY/NO_PROXY`（代码级，每轮写入 `cfst.log`）；
+  2. cfst 为 Go 程序、用自定义 TCP 拨号测速，既不读环境代理也不读 Windows 系统代理
+     （WinINET 仅影响订阅拉取等 HTTP 请求）——已实证：给 cfst 配置死代理地址时测速照常完成；
+  3. 启动时检测 TUN/TAP 虚拟网卡（Clash TUN 模式会在网络层全局接管流量，应用层无法绕过），
+     检测到即警告——**开 TUN 期间测速结果不可信，请关闭 TUN 再用本服务**。
+
 ## 日志与排查
 
 - 服务日志：`optimal_ip/server.log`

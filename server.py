@@ -40,10 +40,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+IS_WINDOWS = os.name == "nt"
+CFST_NAME = "cfst.exe" if IS_WINDOWS else "cfst"
+
+if IS_WINDOWS:
+    # 日志被重定向到文件时 Windows 默认用 GBK 编码，而现代编辑器多为 UTF-8；
+    # 统一改成 UTF-8 输出，避免日志出现乱码
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 def _detect_cfst_dir():
-    """选择与当前平台匹配的 cfst 目录（如 cfst_darwin_arm64 / cfst_linux_amd64）；
-    无完全匹配时取任意含 cfst 可执行文件的目录。"""
+    """选择与当前平台匹配的 cfst 目录（如 cfst_windows_amd64 / cfst_darwin_arm64 /
+    cfst_linux_amd64）；无完全匹配时取任意含 cfst 可执行文件的目录。"""
     arch = platform.machine().lower()
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64"}.get(arch, arch)
     preferred = os.path.join(BASE_DIR, "cfst", "cfst_%s_%s" % (sys.platform, arch))
@@ -52,13 +64,13 @@ def _detect_cfst_dir():
     if os.path.isdir(cfst_root):
         candidates += [os.path.join(cfst_root, n) for n in sorted(os.listdir(cfst_root))]
     for candidate in candidates:
-        if os.path.isfile(os.path.join(candidate, "cfst")):
+        if os.path.isfile(os.path.join(candidate, CFST_NAME)):
             return candidate
     return preferred
 
 
 CFST_DIR = _detect_cfst_dir()
-CFST_BIN = os.path.join(CFST_DIR, "cfst")
+CFST_BIN = os.path.join(CFST_DIR, CFST_NAME)
 STATE_DIR = os.path.join(BASE_DIR, "optimal_ip")
 ENV_PATH = os.path.join(BASE_DIR, ".env")
 
@@ -68,6 +80,7 @@ RESULT_FILE = os.path.join(STATE_DIR, "result.csv")
 RESULT_TMP = RESULT_FILE + ".tmp"   # 测速中先写临时文件，成功后原子替换
 IP_LIST_FILE = os.path.join(STATE_DIR, "ip.txt")
 CFST_LOG_FILE = os.path.join(STATE_DIR, "cfst.log")
+CFST_CONSOLE_LOG = os.path.join(STATE_DIR, "cfst_console.log")   # cfst 原始输出
 
 CF_IPV4_URL = "https://www.cloudflare.com/ips-v4"
 RUN_TIMEOUT = 20 * 60                 # 单次 cfst 运行超时（秒）
@@ -76,6 +89,71 @@ IP_LIST_REFRESH_INTERVAL = 24 * 3600  # IP 段列表刷新间隔（秒）
 
 def log(message):
     print("[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), message), flush=True)
+
+
+# --------------------------------------------------------------------------
+# Windows：用作业对象（Job Object）托管 cfst 子进程
+#
+# Windows 没有 SIGTERM/进程组信号，服务被强杀（如计划任务、任务管理器结束任务）时
+# cfst 会变成孤儿进程继续跑。把 cfst 放进一个「句柄关闭即全部终止」的作业对象里，
+# 服务进程一旦退出（无论何种方式），系统会连带结束作业内的所有子进程。
+# --------------------------------------------------------------------------
+
+def _win_job_assign(proc):
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_ulonglong) for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            raise OSError("CreateJobObjectW 失败")
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000   # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info))  # 9 = ExtendedLimitInformation
+        if not ok:
+            raise OSError("SetInformationJobObject 失败")
+        if not kernel32.AssignProcessToJobObject(job, int(proc._handle)):
+            raise OSError("AssignProcessToJobObject 失败")
+        global _CFST_JOB   # 持有句柄直到进程退出，句柄关闭时作业内进程被系统结束
+        _CFST_JOB = job
+    except Exception as e:
+        log("警告: cfst 进程托管（Job Object）设置失败: %s" % e)
+
+
+_CFST_JOB = None
 
 
 # --------------------------------------------------------------------------
@@ -136,9 +214,38 @@ def _extract_origin(sub_url):
     return None, None
 
 
+def _extract_ws_host(sub_url):
+    """从订阅地址中的 vless://... 解析节点的 ws Host（再退化为 sni），
+    作为「优选 IP + SNI 直连」的备选 SNI：订阅域名与节点 SNI 可能不同。"""
+    if not sub_url:
+        return None
+    candidates = []
+    try:
+        query = urllib.parse.urlparse(sub_url).query
+        for value in urllib.parse.parse_qs(query).get("url", []):
+            candidates.append(urllib.parse.unquote(value))
+    except Exception:
+        pass
+    candidates.append(urllib.parse.unquote(sub_url))
+    for inner in candidates:
+        params = {}
+        for part in inner.split("?", 1)[-1].split("&"):
+            key, _, value = part.partition("=")
+            if key and value:
+                params[key.lower()] = urllib.parse.unquote(value)
+        for key in ("host", "sni"):
+            value = (params.get(key) or "").strip()
+            # 只接受合法域名；ws Host 带端口时去掉端口
+            value = value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+            if re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", value):
+                return value
+    return None
+
+
 _AUTO_IP, _AUTO_PORT = _extract_origin(SUB_URL)
 ORIG_IP = env_str("original_ip") or _AUTO_IP   # 要被替换的原始 IP
 PROXY_PORT = _AUTO_PORT                        # 节点端口
+SUB_ORIG_SNI = _extract_ws_host(SUB_URL)       # 节点 ws Host / SNI（备用）
 
 HOST = env_str("host", "127.0.0.1") or "127.0.0.1"
 PORT = env_int("port", 9986)
@@ -146,6 +253,7 @@ INTERVAL = max(60, env_int("interval_minutes", 30) * 60)
 COOLDOWN = max(0, env_int("trigger_cooldown_seconds", 300))
 TEST_PORT = env_int("test_port", PROXY_PORT or 443)
 EXTRA_ARGS = shlex.split(env_str("cfst_extra_args"))
+PYTHON_EXE = env_str("python_exe")           # 可选，仅 Windows：指定虚拟环境 python（不设则用当前解释器）
 UPSTREAM_CACHE = max(0, env_int("upstream_cache_seconds", 60))
 PROFILE_UPDATE_HOURS = env_int("profile_update_hours", 1)
 UPSTREAM_PROXY = env_str("upstream_proxy")   # 可选，例如 http://127.0.0.1:7897
@@ -313,25 +421,44 @@ def _cfst_worker(reason):
     cmd = _cfst_command()
     log("cfst 测速开始（触发: %s，测速端口 %s）" % (reason, TEST_PORT))
     detail = ["触发原因: %s" % reason, "命令: %s" % " ".join(cmd)]
+    # 输出不能丢弃也不能接管道：cfst 在无控制台窗口（CREATE_NO_WINDOW）运行时，
+    # 标准句柄无效会让它写完进度条就直接退出（实测退出码 0xFFFFFFFF、无结果文件）；
+    # 接 PIPE 又会在缓冲区满时阻塞。这里统一接到追加写入的日志文件，
+    # 既保证测速正常，也留存每轮的原始输出便于排查。
+    popen_kwargs = dict(cwd=CFST_DIR, stdin=subprocess.DEVNULL)
+    if IS_WINDOWS:
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    # 测速必须直连：cfst 子进程环境一律剥离代理变量（HTTP(S)_PROXY/ALL_PROXY/NO_PROXY），
+    # 防止系统代理污染测速数据。cfst 本身是 Go 程序、用自定义 TCP 拨号测速，既不读
+    # Windows 系统代理也不读环境代理（已实证：配置死代理地址时测速照常完成），
+    # 剥离环境变量是纵深防御；网络层的 TUN 模式由启动时的 _tun_adapters_present() 检测。
+    popen_kwargs["env"] = {k: v for k, v in os.environ.items()
+                           if k.lower() not in
+                           ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+    detail.append("环境: 已剥离 HTTP(S)_PROXY/ALL_PROXY/NO_PROXY（cfst 测速直连，不受系统代理影响）")
+    console = open(CFST_CONSOLE_LOG, "ab", buffering=0)
+    popen_kwargs["stdout"] = console
+    popen_kwargs["stderr"] = console
     try:
-        proc = subprocess.Popen(cmd, cwd=CFST_DIR, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        _win_job_assign(proc)
         with STATE.lock:
             STATE.proc = proc
         try:
-            _out, err = proc.communicate(timeout=RUN_TIMEOUT)
+            proc.wait(timeout=RUN_TIMEOUT)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.communicate()
+            proc.wait()
             raise RuntimeError("cfst 运行超时（>%d 分钟）" % (RUN_TIMEOUT // 60))
-        if proc.returncode != 0:
-            tail = (err or "").strip()[-500:]
-            raise RuntimeError("cfst 退出码 %s: %s" % (proc.returncode, tail or "无错误输出"))
         # 测速成功：原子替换结果文件，保证 /ip、/result.csv 任何时刻
-        # 都能读到最近一个完整轮次的数据
+        # 都能读到最近一个完整轮次的数据。
+        # 用结果文件判断成功：cfst 结束时会等待回车（非交互模式下可能返回异常退出码），
+        # 但结果文件已完整写出
         if not os.path.exists(RESULT_TMP):
-            raise RuntimeError("cfst 未生成结果文件")
+            reason_txt = "被终止" if proc.returncode < 0 else str(proc.returncode)
+            raise RuntimeError("cfst 未生成结果文件（退出码 %s）" % reason_txt)
         os.replace(RESULT_TMP, RESULT_FILE)
+        detail.append("cfst 退出码: %s（产物: %s）" % (proc.returncode, RESULT_FILE))
         best, top = _parse_best_ip()
         if not best:
             raise RuntimeError("未能从 result.csv 解析出可用 IP")
@@ -361,6 +488,10 @@ def _cfst_worker(reason):
         log("cfst 测速失败（保留旧优选 IP）: %s" % e)
         _append_cfst_log("\n".join(detail))
     finally:
+        try:
+            console.close()
+        except Exception:
+            pass
         with STATE.lock:
             STATE.proc = None
             STATE.running = False
@@ -431,28 +562,42 @@ def _fetch_via_cf_ip(user_agent, ip):
     与 vless 节点的优选原理一致，且不依赖 DNS 解析和本地代理。
     """
     ctx = ssl.create_default_context()
-    sock = socket.create_connection((ip, SUB_PORT), timeout=FETCH_TIMEOUT)
-    sock.settimeout(FETCH_TIMEOUT)
-    tls = ctx.wrap_socket(sock, server_hostname=SUB_HOST)
-    try:
-        conn = http.client.HTTPSConnection(SUB_HOST, SUB_PORT, timeout=FETCH_TIMEOUT)
-        conn.sock = tls
-        conn.request("GET", SUB_PATH,
-                     headers={"User-Agent": user_agent or "clash-verge/1.0"})
-        resp = conn.getresponse()
-        body = resp.read()
-        headers = {k.lower(): v for k, v in resp.getheaders()}
-        status = resp.status
-    finally:
+    errors = []
+    tried = []
+    for sni in (SUB_HOST, SUB_ORIG_SNI):
+        # 订阅域名与原节点 SNI 不一致时（如多入口订阅），两者都尝试
+        if not sni or sni in tried:
+            continue
+        tried.append(sni)
+        tls = None
         try:
-            tls.close()
-        except Exception:
-            pass
-    if status != 200:
-        raise RuntimeError("HTTP %s" % status)
-    if not body:
-        raise RuntimeError("响应为空")
-    return body, headers
+            sock = socket.create_connection((ip, SUB_PORT), timeout=FETCH_TIMEOUT)
+            sock.settimeout(FETCH_TIMEOUT)
+            tls = ctx.wrap_socket(sock, server_hostname=sni)
+            conn = http.client.HTTPSConnection(sni, SUB_PORT, timeout=FETCH_TIMEOUT)
+            conn.sock = tls
+            conn.request("GET", SUB_PATH,
+                         headers={"User-Agent": user_agent or "clash-verge/1.0"})
+            resp = conn.getresponse()
+            body = resp.read()
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            status = resp.status
+        except Exception as e:
+            errors.append("%s@%s: %s" % (sni, ip, e))
+            continue
+        finally:
+            if tls is not None:
+                try:
+                    tls.close()
+                except Exception:
+                    pass
+        if status != 200:
+            errors.append("%s@%s: HTTP %s" % (sni, ip, status))
+        elif not body:
+            errors.append("%s@%s: 响应为空" % (sni, ip))
+        else:
+            return body, headers
+    raise RuntimeError("; ".join(errors) or "无可用边缘 IP/SNI")
 
 
 def _fetch_direct(user_agent):
@@ -760,8 +905,40 @@ class Handler(BaseHTTPRequestHandler):
 # 入口
 # --------------------------------------------------------------------------
 
+def _tun_adapters_present():
+    """Windows：检测 TUN/TAP 虚拟网卡（如 Clash TUN 模式）。
+
+    TUN 模式在网络层接管所有流量，cfst 测速会被迫经过代理——测得的是代理链路
+    而非本机到 CF 边缘的直连质量。应用层无法绕过，只能在启动时检测并警告。
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "@(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object "
+             "$_.Status -eq 'Up' -and $_.InterfaceDescription -match "
+             "'TAP|TUN|WireGuard|Meta|Mihomo|sing-box|tun2socks').Count"],
+            capture_output=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return int(out.stdout.decode("ascii", "replace").strip() or 0) > 0
+    except Exception:
+        return False
+
+
 def main():
     os.makedirs(STATE_DIR, exist_ok=True)
+
+    # 虚拟环境启动器的坑：pyenv-win-venv 等虚拟环境里的 python.exe 本身是启动器，
+    # 它会再用「基础解释器」把 server.py 启动一遍（此时 PYTHONPATH 已含依赖）。
+    # 那样会形成 launcher + 真正服务两个进程，占端口的却是子进程。
+    # 这里在启动器进程里直接改为用基础解释器重写命令行，保持单一进程。
+    if os.environ.get("OPTSUB_REEXEC") != "1":
+        vexec = (sys._base_executable or "")
+        if vexec and os.path.realpath(vexec) != os.path.realpath(sys.executable):
+            os.environ["OPTSUB_REEXEC"] = "1"
+            log("检测到虚拟环境启动器，改用基础解释器直接运行: %s" % vexec)
+            os.execv(vexec, [vexec, os.path.abspath(__file__)] + sys.argv[1:])
 
     if not SUB_URL:
         log("错误: .env 中缺少 sub_url")
@@ -777,6 +954,9 @@ def main():
         sys.exit(1)
 
     load_state()
+    if IS_WINDOWS and _tun_adapters_present():
+        log("警告: 检测到 TUN/TAP 虚拟网卡（可能是 Clash TUN 模式）——测速流量会在网络层"
+            "被截走，测得的是代理链路而非直连质量。如需真实直连测速，请关闭 TUN 后重启本服务。")
     if STATE.best_ip:
         age = ""
         if STATE.updated_at:
