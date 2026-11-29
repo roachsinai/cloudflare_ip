@@ -437,7 +437,10 @@ def _cfst_worker(reason):
                            if k.lower() not in
                            ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
     detail.append("环境: 已剥离 HTTP(S)_PROXY/ALL_PROXY/NO_PROXY（cfst 测速直连，不受系统代理影响）")
-    console = open(CFST_CONSOLE_LOG, "ab", buffering=0)
+    # 每轮覆盖写入（"wb"）：本服务 30 分钟一轮全天候运行，追加模式会让日志
+    # 无限增长（估算每月数百 MB）；每轮摘要在 cfst.log，这里只需保留最近一轮
+    # 的原始输出用于排查
+    console = open(CFST_CONSOLE_LOG, "wb", buffering=0)
     popen_kwargs["stdout"] = console
     popen_kwargs["stderr"] = console
     try:
