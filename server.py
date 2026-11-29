@@ -284,6 +284,7 @@ class State(object):
         self.running = False
         self.last_reason = ""
         self.proc = None           # 正在运行的 cfst 子进程
+        self.stopping = False      # 服务正在停机（此时终止 cfst 属正常行为）
         self.fetch_method = ""     # 上次成功的上游拉取方式
 
 
@@ -455,6 +456,14 @@ def _cfst_worker(reason):
         # 用结果文件判断成功：cfst 结束时会等待回车（非交互模式下可能返回异常退出码），
         # 但结果文件已完整写出
         if not os.path.exists(RESULT_TMP):
+            with STATE.lock:
+                interrupted = STATE.stopping
+            if interrupted:
+                # 服务停机时主动终止 cfst：不算故障，沿用上一轮优选结果
+                log("cfst 本轮测速因服务停机被中断，沿用上一轮优选 IP")
+                detail.append("中断: 服务停机（退出码 %s）" % proc.returncode)
+                _append_cfst_log("\n".join(detail))
+                return
             reason_txt = "被终止" if proc.returncode < 0 else str(proc.returncode)
             raise RuntimeError("cfst 未生成结果文件（退出码 %s）" % reason_txt)
         os.replace(RESULT_TMP, RESULT_FILE)
@@ -977,6 +986,7 @@ def main():
         log("收到信号 %s，正在退出..." % signum)
         SHUTDOWN.set()
         with STATE.lock:
+            STATE.stopping = True
             if STATE.proc:
                 try:
                     STATE.proc.terminate()
