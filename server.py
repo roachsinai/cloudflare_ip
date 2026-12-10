@@ -266,8 +266,8 @@ TEST_PORT = env_int("test_port", PROXY_PORT or 443)
 EXTRA_ARGS = shlex.split(env_str("cfst_extra_args"))
 # 种子池：先只测历史表现好的种子 IP，达标即采用；否则回退全量测速
 SEED_COUNT = max(0, env_int("seed_count", 10))          # 容量，0 = 禁用（总是全量）
-SEED_MAX_LATENCY = env_int("seed_max_latency_ms", 300)  # 种子轮达标：平均延迟上限 ms
-SEED_MIN_SPEED = env_float("seed_min_speed_mb", 3.0)    # 种子轮达标：下载速度下限 MB/s
+SEED_MAX_LATENCY = env_int("seed_max_latency_ms", 400)  # 种子轮达标：平均延迟上限 ms
+SEED_MIN_SPEED = env_float("seed_min_speed_mb", 2.0)    # 种子轮达标：下载速度下限 MB/s
 PYTHON_EXE = env_str("python_exe")           # 可选，仅 Windows：指定虚拟环境 python（不设则用当前解释器）
 UPSTREAM_CACHE = max(0, env_int("upstream_cache_seconds", 60))
 PROFILE_UPDATE_HOURS = env_int("profile_update_hours", 1)

@@ -49,7 +49,7 @@ Clash Verge ──GET /sub──▶ server.py（127.0.0.1:9986）
 ```
 
 - **两步测速（种子池）**：每轮测速先只测「种子池」里历史表现好的 IP（默认 10 个，
-  带 `-tl 300 -sl 3` 达标门槛），有达标者直接采用（约 1~2 分钟）；全部不达标才回退
+  带 `-tl 400 -sl 2` 达标门槛），有达标者直接采用（约 1~2 分钟）；全部不达标才回退
   全量测速（约 5 分钟）。全量轮的优胜者进入种子池，**先进先出**淘汰；种子轮达标者
   刷新为最新。`seed_count=0` 可禁用（总是全量）。种子池见 `optimal_ip/seed_ips.txt`
   和 `/status` 的 `seeds` 字段；
@@ -86,8 +86,8 @@ Clash Verge ──GET /sub──▶ server.py（127.0.0.1:9986）
 | `interval_minutes` | `30` | 定时测速间隔 |
 | `trigger_cooldown_seconds` | `300` | Verge 刷新触发测速的冷却时间 |
 | `seed_count` | `10` | 种子池容量；`0` 禁用种子轮（总是全量） |
-| `seed_max_latency_ms` | `300` | 种子轮达标：平均延迟上限（ms） |
-| `seed_min_speed_mb` | `3.0` | 种子轮达标：下载速度下限（MB/s） |
+| `seed_max_latency_ms` | `400` | 种子轮达标：平均延迟上限（ms） |
+| `seed_min_speed_mb` | `2.0` | 种子轮达标：下载速度下限（MB/s） |
 | `test_port` | 节点端口 | cfst 测速端口（留空自动取节点端口；可改 `443`） |
 | `cfst_extra_args` | 空 | 附加 cfst 参数，如 `-dn 5 -dt 5 -t 2` |
 | `upstream_cache_seconds` | `60` | 上游订阅缓存秒数 |
