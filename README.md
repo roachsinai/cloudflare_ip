@@ -84,7 +84,7 @@ Clash Verge ──GET /sub──▶ server.py（127.0.0.1:9986）
 | `cfst_extra_args` | 空 | 附加 cfst 参数，如 `-dn 5 -dt 5 -t 2` |
 | `upstream_cache_seconds` | `60` | 上游订阅缓存秒数 |
 | `profile_update_hours` | `1` | 返回给 Verge 的自动更新间隔（小时，覆盖上游的 24h），`0` 禁用 |
-| `upstream_proxy` | 空 | 可选本地代理（如 `http://127.0.0.1:7897`），前两种拉取方式都失败时使用 |
+| `upstream_proxy` | 空 | 可选本地代理（如 Clash 混合端口 `http://127.0.0.1:7897`）；配置后优先尝试，代理不可用时瞬时回退直连 |
 | `original_ip` | 自动解析 | 要被替换的原始 IP（默认从 sub_url 解析） |
 
 改完 `.env` 后 `./stop.sh && ./start.sh` 生效。

@@ -648,11 +648,14 @@ def fetch_upstream(user_agent):
         if preferred == "proxy" and not UPSTREAM_PROXY:
             preferred = ""   # 代理配置已被移除
         order = [preferred] if preferred else []
+        if UPSTREAM_PROXY and "proxy" not in order:
+            # 显式配置的代理优先尝试：直连链路质量差时，先走优选 IP/直连会
+            # 各浪费一个 10~20 秒的读超时才轮到代理；而代理不可用（Clash 未运行）
+            # 是连接拒绝、瞬时失败，立即回退无超时代价
+            order.insert(0, "proxy")
         for name in ("cf_ip", "direct"):
             if name not in order:
                 order.append(name)
-        if UPSTREAM_PROXY and "proxy" not in order:
-            order.append("proxy")
 
         last_error = ""
         for method in order:
