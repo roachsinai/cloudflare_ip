@@ -79,6 +79,7 @@ BEST_IP_FILE = os.path.join(STATE_DIR, "best_ip.txt")
 RESULT_FILE = os.path.join(STATE_DIR, "result.csv")
 RESULT_TMP = RESULT_FILE + ".tmp"   # 测速中先写临时文件，成功后原子替换
 IP_LIST_FILE = os.path.join(STATE_DIR, "ip.txt")
+SEED_FILE = os.path.join(STATE_DIR, "seed_ips.txt")  # 种子池（一行一个 IP）
 CFST_LOG_FILE = os.path.join(STATE_DIR, "cfst.log")
 CFST_CONSOLE_LOG = os.path.join(STATE_DIR, "cfst_console.log")   # cfst 原始输出
 
@@ -193,6 +194,16 @@ def env_int(key, default):
         return default
 
 
+def env_float(key, default):
+    raw = ENV.get(key.lower(), "")
+    if not raw:
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
 SUB_URL = env_str("sub_url")
 
 
@@ -253,6 +264,10 @@ INTERVAL = max(60, env_int("interval_minutes", 30) * 60)
 COOLDOWN = max(0, env_int("trigger_cooldown_seconds", 300))
 TEST_PORT = env_int("test_port", PROXY_PORT or 443)
 EXTRA_ARGS = shlex.split(env_str("cfst_extra_args"))
+# 种子池：先只测历史表现好的种子 IP，达标即采用；否则回退全量测速
+SEED_COUNT = max(0, env_int("seed_count", 10))          # 容量，0 = 禁用（总是全量）
+SEED_MAX_LATENCY = env_int("seed_max_latency_ms", 300)  # 种子轮达标：平均延迟上限 ms
+SEED_MIN_SPEED = env_float("seed_min_speed_mb", 3.0)    # 种子轮达标：下载速度下限 MB/s
 PYTHON_EXE = env_str("python_exe")           # 可选，仅 Windows：指定虚拟环境 python（不设则用当前解释器）
 UPSTREAM_CACHE = max(0, env_int("upstream_cache_seconds", 60))
 PROFILE_UPDATE_HOURS = env_int("profile_update_hours", 1)
@@ -283,6 +298,7 @@ class State(object):
         self.last_error = ""
         self.running = False
         self.last_reason = ""
+        self.last_round = ""      # 最近一轮类型：seed（种子轮命中）/ full（全量轮）
         self.proc = None           # 正在运行的 cfst 子进程
         self.stopping = False      # 服务正在停机（此时终止 cfst 属正常行为）
         self.fetch_method = ""     # 上次成功的上游拉取方式
@@ -311,6 +327,7 @@ def load_state():
     STATE.last_finished_at = float(data.get("last_finished_at") or 0)
     STATE.last_error = data.get("last_error") or ""
     STATE.fetch_method = data.get("fetch_method") or ""
+    STATE.last_round = data.get("last_round") or ""
 
 
 def save_state():
@@ -322,6 +339,7 @@ def save_state():
             "last_finished_at": STATE.last_finished_at,
             "last_error": STATE.last_error,
             "fetch_method": STATE.fetch_method,
+            "last_round": STATE.last_round,
         }
     tmp = STATE_FILE + ".tmp"
     try:
@@ -357,7 +375,9 @@ def refresh_ip_list():
         return False
 
 
-def _cfst_command():
+def _cfst_command(seed_ips=None):
+    """构造 cfst 命令。传入 seed_ips 时为种子轮：只测种子池，
+    并以延迟/速度门槛过滤（-tl/-sl），输出即达标 IP。"""
     cmd = [
         CFST_BIN,
         "-t", "4",       # 延迟测速次数
@@ -367,7 +387,10 @@ def _cfst_command():
         "-p", "10",
         "-o", RESULT_TMP,
     ]
-    if os.path.exists(IP_LIST_FILE):
+    if seed_ips:
+        cmd += ["-ip", ",".join(seed_ips),
+                "-tl", str(SEED_MAX_LATENCY), "-sl", str(SEED_MIN_SPEED)]
+    elif os.path.exists(IP_LIST_FILE):
         cmd += ["-f", IP_LIST_FILE]
     return cmd + EXTRA_ARGS
 
@@ -418,14 +441,60 @@ def _append_cfst_log(text):
         pass
 
 
-def _cfst_worker(reason):
-    cmd = _cfst_command()
-    log("cfst 测速开始（触发: %s，测速端口 %s）" % (reason, TEST_PORT))
-    detail = ["触发原因: %s" % reason, "命令: %s" % " ".join(cmd)]
+# --------------------------------------------------------------------------
+# 种子池：历史表现好的 IP 集合，先测它们，达标即采用
+# --------------------------------------------------------------------------
+
+def _load_seeds():
+    """读取种子池（一行一个 IP，顺序即新旧：头部最老、尾部最新）。"""
+    try:
+        with open(SEED_FILE, encoding="utf-8") as f:
+            return [line.strip() for line in f
+                    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", line.strip())]
+    except Exception:
+        return []
+
+
+def _save_seeds(seeds):
+    tmp = SEED_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(seeds) + ("\n" if seeds else ""))
+        os.replace(tmp, SEED_FILE)
+    except Exception as e:
+        log("保存种子池失败: %s" % e)
+
+
+def _refresh_seeds(performers):
+    """按「先进先出」维护种子池。
+
+    performers 为本轮表现达标的 IP 列表（顺序即优劣，越靠前越优）：
+    - 已在池中的刷新为最新（移到尾部）
+    - 新 IP 追加为最新
+    - 超出容量时从头部（最老）淘汰
+    返回更新后的种子池。
+    """
+    seeds = _load_seeds()
+    rest = [ip for ip in seeds if ip not in performers]
+    merged = (rest + list(performers))[-SEED_COUNT:] if SEED_COUNT > 0 else []
+    if merged != seeds:
+        _save_seeds(merged)
+    return merged
+
+
+class _Interrupted(Exception):
+    """服务停机导致的正常中断，不算故障。"""
+
+
+def _run_cfst_process(cmd, detail):
+    """运行一次 cfst，成功后原子替换 result.csv 并返回 (best, top)。
+
+    无产物/超时/异常时抛 RuntimeError；服务停机中断抛 _Interrupted。
+    """
     # 输出不能丢弃也不能接管道：cfst 在无控制台窗口（CREATE_NO_WINDOW）运行时，
     # 标准句柄无效会让它写完进度条就直接退出（实测退出码 0xFFFFFFFF、无结果文件）；
-    # 接 PIPE 又会在缓冲区满时阻塞。这里统一接到追加写入的日志文件，
-    # 既保证测速正常，也留存每轮的原始输出便于排查。
+    # 接 PIPE 又会在缓冲区满时阻塞。这里统一接到覆盖写入的日志文件，
+    # 既保证测速正常，也留存最近一轮的原始输出用于排查。
     popen_kwargs = dict(cwd=CFST_DIR, stdin=subprocess.DEVNULL)
     if IS_WINDOWS:
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -436,10 +505,6 @@ def _cfst_worker(reason):
     popen_kwargs["env"] = {k: v for k, v in os.environ.items()
                            if k.lower() not in
                            ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
-    detail.append("环境: 已剥离 HTTP(S)_PROXY/ALL_PROXY/NO_PROXY（cfst 测速直连，不受系统代理影响）")
-    # 每轮覆盖写入（"wb"）：本服务 30 分钟一轮全天候运行，追加模式会让日志
-    # 无限增长（估算每月数百 MB）；每轮摘要在 cfst.log，这里只需保留最近一轮
-    # 的原始输出用于排查
     console = open(CFST_CONSOLE_LOG, "wb", buffering=0)
     popen_kwargs["stdout"] = console
     popen_kwargs["stderr"] = console
@@ -454,19 +519,14 @@ def _cfst_worker(reason):
             proc.kill()
             proc.wait()
             raise RuntimeError("cfst 运行超时（>%d 分钟）" % (RUN_TIMEOUT // 60))
-        # 测速成功：原子替换结果文件，保证 /ip、/result.csv 任何时刻
-        # 都能读到最近一个完整轮次的数据。
         # 用结果文件判断成功：cfst 结束时会等待回车（非交互模式下可能返回异常退出码），
-        # 但结果文件已完整写出
+        # 但结果文件已完整写出。原子替换保证 /ip、/result.csv 任何时刻
+        # 都能读到最近一个完整轮次的数据。
         if not os.path.exists(RESULT_TMP):
             with STATE.lock:
                 interrupted = STATE.stopping
             if interrupted:
-                # 服务停机时主动终止 cfst：不算故障，沿用上一轮优选结果
-                log("cfst 本轮测速因服务停机被中断，沿用上一轮优选 IP")
-                detail.append("中断: 服务停机（退出码 %s）" % proc.returncode)
-                _append_cfst_log("\n".join(detail))
-                return
+                raise _Interrupted("cfst 因服务停机被中断（退出码 %s）" % proc.returncode)
             reason_txt = "被终止" if proc.returncode < 0 else str(proc.returncode)
             raise RuntimeError("cfst 未生成结果文件（退出码 %s）" % reason_txt)
         os.replace(RESULT_TMP, RESULT_FILE)
@@ -474,17 +534,79 @@ def _cfst_worker(reason):
         best, top = _parse_best_ip()
         if not best:
             raise RuntimeError("未能从 result.csv 解析出可用 IP")
-        now = time.time()
+        return best, top
+    finally:
+        try:
+            console.close()
+        except Exception:
+            pass
         with STATE.lock:
-            STATE.best_ip = best
-            STATE.updated_at = now
-            STATE.last_finished_at = now
-            STATE.last_error = ""
-        save_state()
-        detail.append("结果(前3):")
-        detail.extend("  " + _format_result_row(row) for row in top)
-        detail.append("优选 IP: %s" % best)
+            STATE.proc = None
+
+
+def _commit_round(best, top, detail, round_type):
+    """提交一轮测速结果：更新优选 IP 与状态。"""
+    now = time.time()
+    with STATE.lock:
+        STATE.best_ip = best
+        STATE.updated_at = now
+        STATE.last_finished_at = now
+        STATE.last_error = ""
+        STATE.last_round = round_type
+    save_state()
+    detail.append("结果(前3):")
+    detail.extend("  " + _format_result_row(row) for row in top)
+    detail.append("优选 IP: %s（%s）" % (best, "种子轮" if round_type == "seed" else "全量轮"))
+
+
+def _cfst_worker(reason):
+    log("cfst 测速开始（触发: %s，测速端口 %s）" % (reason, TEST_PORT))
+    detail = ["触发原因: %s" % reason,
+              "环境: 已剥离 HTTP(S)_PROXY/ALL_PROXY/NO_PROXY（cfst 测速直连，不受系统代理影响）"]
+    try:
+        # ---- 第一步：种子轮（有种子时）----
+        # 只测种子池里的 IP（带 -tl/-sl 达标门槛），比全量快得多；
+        # 有达标者就直接采用，本轮到此为止
+        seeds = _load_seeds()
+        if SEED_COUNT > 0 and seeds:
+            cmd = _cfst_command(seed_ips=seeds)
+            detail.append("种子轮命令: %s" % " ".join(cmd))
+            try:
+                best, top = _run_cfst_process(cmd, detail)
+            except _Interrupted:
+                raise
+            except Exception as e:
+                detail.append("种子轮失败（转入全量）: %s" % e)
+                log("种子轮异常（转入全量测速）: %s" % e)
+            else:
+                performers = [row["ip"] for row in _read_result_rows()]
+                if performers:
+                    _commit_round(best, top, detail, "seed")
+                    pool = _refresh_seeds(performers)
+                    detail.append("种子池: 达标 %d 个已刷新为最新，当前 %d 个"
+                                  % (len(performers), len(pool)))
+                    log("cfst 种子轮命中: 优选 IP -> %s（种子 %d 个，达标 %d 个）"
+                        % (best, len(seeds), len(performers)))
+                    _append_cfst_log("\n".join(detail))
+                    return
+                detail.append("种子轮: %d 个种子无一达标（延迟>%dms 或 速度<%sMB/s），转入全量"
+                              % (len(seeds), SEED_MAX_LATENCY, SEED_MIN_SPEED))
+                log("种子轮未达标（%d 个种子），转入全量测速" % len(seeds))
+
+        # ---- 第二步：全量轮（原流程） ----
+        cmd = _cfst_command()
+        detail.append("全量轮命令: %s" % " ".join(cmd))
+        best, top = _run_cfst_process(cmd, detail)
+        _commit_round(best, top, detail, "full")
+        ranked = [row["ip"] for row in _read_result_rows() if _speed_value(row) > 0]
+        pool = _refresh_seeds(ranked)
+        detail.append("种子池: 入选 %d，当前 %d 个" % (len(ranked), len(pool)))
         log("cfst 测速完成: 优选 IP -> %s（原 IP: %s）" % (best, ORIG_IP))
+        _append_cfst_log("\n".join(detail))
+    except _Interrupted as e:
+        # 服务停机时主动终止 cfst：不算故障，沿用上一轮优选结果
+        log("cfst 本轮测速因服务停机被中断，沿用上一轮优选 IP")
+        detail.append("中断: %s" % e)
         _append_cfst_log("\n".join(detail))
     except Exception as e:
         try:
@@ -500,12 +622,7 @@ def _cfst_worker(reason):
         log("cfst 测速失败（保留旧优选 IP）: %s" % e)
         _append_cfst_log("\n".join(detail))
     finally:
-        try:
-            console.close()
-        except Exception:
-            pass
         with STATE.lock:
-            STATE.proc = None
             STATE.running = False
 
 
@@ -802,6 +919,7 @@ class Handler(BaseHTTPRequestHandler):
             finished_at = STATE.last_finished_at
             reason = STATE.last_reason
             last_error = STATE.last_error
+            round_type = STATE.last_round
         rows = _read_result_rows()
         finished_str = (datetime.fromtimestamp(finished_at).strftime("%Y-%m-%d %H:%M:%S")
                         if finished_at else "")
@@ -823,6 +941,7 @@ class Handler(BaseHTTPRequestHandler):
                 "round_finished_at": finished_at,
                 "round_finished_at_str": finished_str,
                 "round_reason": reason,
+                "round_type": round_type,
                 "test_port": TEST_PORT,
                 "count": len(rows),
                 "ranked_count": len(ranked),
@@ -857,10 +976,11 @@ class Handler(BaseHTTPRequestHandler):
         if last_error:
             parts.append('<div class="err">上轮测速失败：%s（已保留旧优选 IP）</div>'
                          % escape(last_error))
-        parts.append('<div class="meta">本轮完成：%s · 触发：%s · 测速端口：%s · '
+        parts.append('<div class="meta">本轮完成：%s · 方式：%s · 触发：%s · 测速端口：%s · '
                      '当前优选：<b>%s</b></div>'
-                     % (escape(finished_str or "无"), escape(reason or "无"),
-                        TEST_PORT, escape(best or "无")))
+                     % (escape(finished_str or "无"),
+                        {"seed": "种子轮", "full": "全量轮"}.get(round_type, "—"),
+                        escape(reason or "无"), TEST_PORT, escape(best or "无")))
         if note:
             parts.append('<div class="meta">%s</div>' % escape(note))
         if not display:
@@ -893,6 +1013,7 @@ class Handler(BaseHTTPRequestHandler):
                 "test_port": TEST_PORT,
                 "running": STATE.running,
                 "last_reason": STATE.last_reason,
+                "last_round": STATE.last_round,
                 "updated_at": STATE.updated_at,
                 "last_started_at": STATE.last_started_at,
                 "last_finished_at": STATE.last_finished_at,
@@ -906,6 +1027,8 @@ class Handler(BaseHTTPRequestHandler):
         data["cooldown_seconds"] = COOLDOWN
         data["sub_url_for_clash"] = "http://%s:%s/sub" % (HOST, PORT)
         data["endpoints"] = ENDPOINTS
+        data["seeds"] = _load_seeds()
+        data["seed_count"] = SEED_COUNT
         self._json(data)
 
     def _serve_file(self, path, ctype):
