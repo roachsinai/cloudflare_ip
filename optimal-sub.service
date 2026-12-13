@@ -1,0 +1,18 @@
+[Unit]
+Description=Cloudflare 优选 IP 订阅服务 (OptimalSub)
+After=network-online.target
+
+[Service]
+# 部署在 ~/gfw 时可直接使用（%h 为用户主目录）；其他路径请相应调整
+WorkingDirectory=%h/gfw
+# 解释器路径按实际环境调整（command -v python3），建议绝对路径直指真实解释器
+ExecStart=/usr/bin/python3 %h/gfw/server.py
+# 日志写入文件（append: 需要 systemd >= 240，实测 Alibaba Linux 8 的 239 亦支持；
+# 不支持时删掉这两行走 journal，用 journalctl --user -u optimal-sub 查看）
+StandardOutput=append:%h/gfw/optimal_ip/server.log
+StandardError=append:%h/gfw/optimal_ip/server.log
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -133,7 +133,23 @@ cp .env.example .env       # 填入 sub_url
 
 - 订阅地址同样是 `http://127.0.0.1:9986/sub`（默认只监听本机回环；如需给其他设备用，
   改 `.env` 的 `host=0.0.0.0`，**切勿暴露到公网**——它会返回你的完整订阅配置）；
-- 开机自启请自行配置 systemd（launchd 的 plist 仅适用于 macOS）。
+- 常驻推荐 **systemd 用户服务**（开机自启 + 崩溃自动拉起 + 日志落文件）：
+
+  ```bash
+  loginctl enable-linger        # 无 SSH 会话时也保持运行
+  mkdir -p ~/.config/systemd/user
+  cp optimal-sub.service optimal-sub-logrotate.service optimal-sub-logrotate.timer \
+     ~/.config/systemd/user/
+  # 按部署路径调整 unit 内的 %h/gfw 与解释器绝对路径
+  systemctl --user daemon-reload
+  systemctl --user enable --now optimal-sub optimal-sub-logrotate.timer
+  ```
+
+  - 日志写入 `optimal_ip/server.log`（`StandardOutput=append:`，systemd ≥240，
+    实测 Alibaba Linux 8 的 239 亦支持；不支持时删掉该行走 journal，
+    用 `journalctl --user -u optimal-sub -f` 查看）；
+  - `optimal-sub-logrotate.timer` 每日执行 `log-rotate.sh`：`server.log` 与
+    `cfst.log` 超 10MB 截断保留最近 2MB，日志不会无限增长。
 
 ## 在 Windows 上运行
 
@@ -183,6 +199,8 @@ Windows 适配已内置在 `server.py`，无需额外配置：
 - 服务日志：`optimal_ip/server.log`
 - 每轮测速摘要：`optimal_ip/cfst.log`
 - 状态速查：`curl http://127.0.0.1:9986/status`
+- 日志不会无限增长：`log-rotate.sh` 超 10MB 截断保留最近 2MB（systemd 部署由
+  `optimal-sub-logrotate.timer` 每日执行；nohup 方式请自行挂 cron/launchd）
 
 常见问题：
 
@@ -202,6 +220,8 @@ start.sh / stop.sh             启动 / 停止
 install-cfst.sh                按平台下载 cfst 二进制（v2.3.5）
 .env.example                   配置模板（复制为 .env 使用）
 com.gfw.optimal-sub.plist      macOS launchd 开机自启配置
+log-rotate.sh                 日志截断（超 10MB 保留最近 2MB，Linux/macOS 通用）
+optimal-sub*.service/.timer   Linux systemd 用户服务示例（常驻 + 日志截断定时器）
 .env                           真实订阅地址 + 服务配置（gitignore，勿外传）
 cfst/                          cfst 二进制目录（install-cfst.sh 下载，gitignore）
 optimal_ip/                    运行产物：best_ip.txt / state.json / result.csv / 日志（gitignore）

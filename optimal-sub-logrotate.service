@@ -1,0 +1,6 @@
+[Unit]
+Description=OptimalSub 日志截断（超 10MB 保留最近 2MB）
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash %h/gfw/log-rotate.sh

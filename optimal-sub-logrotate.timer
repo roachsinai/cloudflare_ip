@@ -1,0 +1,9 @@
+[Unit]
+Description=OptimalSub 日志截断定时器（每日）
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
