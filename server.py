@@ -486,6 +486,10 @@ class _Interrupted(Exception):
     """服务停机导致的正常中断，不算故障。"""
 
 
+class _NoResult(Exception):
+    """cfst 正常结束但没有生成结果文件（种子轮/过滤后无合格 IP），可安全回退。"""
+
+
 def _run_cfst_process(cmd, detail):
     """运行一次 cfst，成功后原子替换 result.csv 并返回 (best, top)。
 
@@ -527,6 +531,11 @@ def _run_cfst_process(cmd, detail):
                 interrupted = STATE.stopping
             if interrupted:
                 raise _Interrupted("cfst 因服务停机被中断（退出码 %s）" % proc.returncode)
+            # cfst 正常结束（退出码 0）却没写结果文件：属于「无达标/无可用 IP」，
+            # 不是运行故障。Windows 上 cfst 结束时会等待回车（stdin 已关闭），
+            # 据此区分「运行失败」与「没有合格结果」，调用方分别按回退/失败处理。
+            if proc.returncode == 0:
+                raise _NoResult("cfst 正常结束但无合格结果")
             reason_txt = "被终止" if proc.returncode < 0 else str(proc.returncode)
             raise RuntimeError("cfst 未生成结果文件（退出码 %s）" % reason_txt)
         os.replace(RESULT_TMP, RESULT_FILE)
@@ -575,6 +584,11 @@ def _cfst_worker(reason):
                 best, top = _run_cfst_process(cmd, detail)
             except _Interrupted:
                 raise
+            except _NoResult:
+                # 种子全部不达标时 cfst -tl/-sl 会过滤掉全部结果，属于正常回退信号
+                detail.append("种子轮: %d 个种子无一达标（延迟>%dms 或 速度<%sMB/s），转入全量"
+                              % (len(seeds), SEED_MAX_LATENCY, SEED_MIN_SPEED))
+                log("种子轮未达标（%d 个种子），转入全量测速" % len(seeds))
             except Exception as e:
                 detail.append("种子轮失败（转入全量）: %s" % e)
                 log("种子轮异常（转入全量测速）: %s" % e)

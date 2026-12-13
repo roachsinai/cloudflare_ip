@@ -25,6 +25,26 @@ function Get-ServerProcess {
     Get-Process -Id $procId -ErrorAction SilentlyContinue
 }
 
+function Show-Tail([string]$path, [int]$n = 10) {
+    # 日志由服务持续追加写入：按「字节」读取并容错解码，避免读到半个多字节
+    # 字符时抛异常（中文 UTF-8 被截断时会误判为启动失败）
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    try {
+        $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+        try {
+            $len = [int][Math]::Min($fs.Length, 20000)
+            $null = $fs.Seek($fs.Length - $len, 'Begin')
+            $buf = New-Object byte[] $len
+            $null = $fs.Read($buf, 0, $len)
+        } finally { $fs.Dispose() }
+        $enc = New-Object System.Text.UTF8Encoding($false, $false)
+        $text = $enc.GetString($buf)
+        ($text -split "`r?`n" | Where-Object { $_ } | Select-Object -Last $n) | ForEach-Object { Write-Host $_ }
+    } catch {
+        Write-Host "(读取日志失败: $($_.Exception.Message))"
+    }
+}
+
 if (-not (Test-Path -LiteralPath $EnvFile)) {
     Write-Host '错误: 缺少 .env 配置文件'
     Write-Host '请先执行: Copy-Item .env.example .env 并填入 sub_url'
@@ -86,16 +106,11 @@ $proc = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine `
 Set-Content -LiteralPath $PidFile -Value $proc.Id -NoNewline
 Write-Host "已启动 (PID $($proc.Id)，解释器 $Py)"
 
-# 等待服务真正就绪（最多 10 秒），并把真正监听端口的 python 进程写入 PID 文件
+# 等待服务真正就绪（最多 10 秒），并把真正监听端口的 python 进程写入 PID 文件。
+# 注意：外层 cmd /c 的退出码不可靠（可能先于探活结束），一律以 /status 是否可访问为准
 $url = "http://127.0.0.1:$Port/status"
 for ($i = 0; $i -lt 50; $i++) {
-    if ($proc.HasExited) {
-        Write-Host "启动失败（退出码 $($proc.ExitCode)），最近日志:"
-        Get-Content -LiteralPath $LogFile -Tail 10 -ErrorAction SilentlyContinue
-        Get-Content -LiteralPath $ErrFile -Tail 10 -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $PidFile -ErrorAction SilentlyContinue
-        exit 1
-    }
+    if ($i -gt 0) { Start-Sleep -Milliseconds 200 }
     try {
         $null = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2
         $listener = Get-NetTCPConnection -LocalPort ([int]$Port) -State Listen -ErrorAction SilentlyContinue |
@@ -105,10 +120,17 @@ for ($i = 0; $i -lt 50; $i++) {
         Write-Host "在 Clash Verge 中使用订阅地址: http://127.0.0.1:$Port/sub"
         Write-Host "查看状态: http://127.0.0.1:$Port/status    日志: optimal_ip\server.log"
         exit 0
-    } catch { }
-    Start-Sleep -Milliseconds 200
+    } catch {
+        if ($proc.HasExited -and -not (Get-NetTCPConnection -LocalPort ([int]$Port) -State Listen -ErrorAction SilentlyContinue)) {
+            Write-Host "启动失败（退出码 $($proc.ExitCode)），最近日志:"
+            Show-Tail $LogFile 10
+            Show-Tail $ErrFile 10
+            Remove-Item -LiteralPath $PidFile -ErrorAction SilentlyContinue
+            exit 1
+        }
+    }
 }
 
 Write-Host '服务进程已运行但尚未就绪，最近日志:'
-Get-Content -LiteralPath $LogFile -Tail 10 -ErrorAction SilentlyContinue
-Get-Content -LiteralPath $ErrFile -Tail 10 -ErrorAction SilentlyContinue
+Show-Tail $LogFile 10
+Show-Tail $ErrFile 10
