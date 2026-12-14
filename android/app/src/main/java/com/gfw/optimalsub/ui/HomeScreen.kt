@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -94,8 +95,7 @@ fun HomeScreen(viewModel: MainViewModel) {
     val progress by viewModel.progress.collectAsState()
     val server by viewModel.serverStatus.collectAsState()
     val logs by viewModel.logs.collectAsState()
-    val pendingDialog by viewModel.pendingVpnDialog.collectAsState()
-    val pendingMismatchDialog by viewModel.pendingNetworkMismatchDialog.collectAsState()
+    val pendingConfirm by viewModel.pendingConfirmDialog.collectAsState()
     val waitingVpnStop by viewModel.waitingVpnStop.collectAsState()
 
     var selectedFilter by remember { mutableStateOf(LogFilter.ALL) }
@@ -117,56 +117,71 @@ fun HomeScreen(viewModel: MainViewModel) {
         }
     }
 
-    if (pendingMismatchDialog != null) {
-        val selectedLabel = optState.activeProfile.label
-        val physicalLabel = net.detectedProfile.label
-        AlertDialog(
-            onDismissRequest = { viewModel.dismissNetworkMismatchDialog() },
-            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFF59E0B)) },
-            title = { Text("当前网络与选中档案不一致") },
-            text = {
-                Text(
-                    "界面选中的是【$selectedLabel】档案，但手机当前实际连接的是【$physicalLabel】。\n\n" +
-                        "• 如需优选【$selectedLabel】，请先在系统状态栏切换手机网络（如关闭 Wi-Fi 改用流量）后再测。\n" +
-                        "• 如要直接测试当前网络，结果将写入【$physicalLabel】档案。"
-                )
-            },
-            confirmButton = {
-                Button(onClick = { viewModel.confirmOptimizeCurrentPhysicalNetwork() }) {
-                    Text("继续测【$physicalLabel】")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.dismissNetworkMismatchDialog() }) {
-                    Text("先去切换网络")
-                }
-            },
-        )
-    }
+    if (pendingConfirm != null) {
+        val req = pendingConfirm!!
+        val physicalProfile = net.detectedProfile
+        val selectedProfile = optState.activeProfile
+        val vpnIntercepting = net.vpnStatus == VpnStatus.ROUTED_THROUGH_VPN
+        val seedsCount = optState.profileState(physicalProfile).seeds.size
+        val modeDesc = when {
+            req.forceFull -> "强制全量测速"
+            cfg.seedCount > 0 && seedsCount > 0 -> "优先种子轮（${seedsCount} 个种子），不达标自动转全量"
+            else -> "全量测速（当前档案无历史种子）"
+        }
 
-    if (pendingDialog != null) {
         AlertDialog(
-            onDismissRequest = { viewModel.dismissVpnDialog() },
-            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFF59E0B)) },
-            title = { Text("检测到 VPN 正在接管流量") },
-            text = {
-                Text(
-                    "当前本 App 流量经过 Clash Meta VPN，直接测速会测到代理链路而非直连质量。\n\n" +
-                        "建议先停止 Clash 再测速；或者在 Clash Meta「设置 → 网络 → 访问控制黑名单」勾选本 App，之后无需关闭代理即可直连测速。"
+            onDismissRequest = { viewModel.dismissConfirmDialog() },
+            icon = {
+                Icon(
+                    imageVector = if (vpnIntercepting) Icons.Default.Warning else if (physicalProfile == NetworkProfile.WIFI) Icons.Default.Wifi else Icons.Default.SignalCellularAlt,
+                    contentDescription = null,
+                    tint = if (vpnIntercepting) Color(0xFFF59E0B) else MaterialTheme.colorScheme.primary,
                 )
             },
+            title = { Text("确认优选【${physicalProfile.label}】") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("• 实际测速网络：${physicalProfile.label}（结果将写入【${physicalProfile.label}】档案）")
+                    Text("• 测速方式：$modeDesc，端口 ${cfg.effectiveTestPort}")
+                    if (selectedProfile != physicalProfile) {
+                        Text(
+                            text = "• 提醒：当前卡片选的是【${selectedProfile.label}】，如需测【${selectedProfile.label}】请先切换手机网络后再测。",
+                            color = Color(0xFFD97706),
+                        )
+                    }
+                    if (vpnIntercepting) {
+                        Text(
+                            text = "• 代理警告：检测到 Clash VPN 正在接管流量，建议先停用 Clash 再测，避免测速失真。",
+                            color = Color(0xFFD97706),
+                        )
+                    } else {
+                        Text(
+                            text = "• 网络状态：${net.statusText}",
+                            color = Color(0xFF10B981),
+                        )
+                    }
+                }
+            },
             confirmButton = {
-                Button(onClick = { viewModel.stopClashAndOptimize(context) }) {
-                    Text("停止 Clash 并测速")
+                if (vpnIntercepting) {
+                    Button(onClick = { viewModel.stopClashAndOptimize(context) }) {
+                        Text("停止 Clash 并测速")
+                    }
+                } else {
+                    Button(onClick = { viewModel.confirmStartOptimizeDirect() }) {
+                        Text("开始测速")
+                    }
                 }
             },
             dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { viewModel.dismissVpnDialog() }) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = { viewModel.dismissConfirmDialog() }) {
                         Text("取消")
                     }
-                    TextButton(onClick = { viewModel.confirmOptimizeIgnoreVpn() }) {
-                        Text("仍直接测速")
+                    if (vpnIntercepting) {
+                        TextButton(onClick = { viewModel.confirmStartOptimizeDirect() }) {
+                            Text("仍直接测速")
+                        }
                     }
                 }
             },
@@ -222,7 +237,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                                 modifier = Modifier.size(14.dp),
                             )
                         },
-                        modifier = Modifier.height(42.dp),
+                        modifier = Modifier.height(50.dp),
                     )
                 }
 
@@ -402,7 +417,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = if (waitingVpnStop) "等待停用 Clash..." else "开始优选 (${net.detectedProfile.label})",
+                            text = if (waitingVpnStop) "等待停用 Clash..." else "开始优选",
                             maxLines = 1,
                         )
                     }
@@ -657,12 +672,12 @@ private fun ProfileSwitchTile(
 
     Row(
         modifier = modifier
-            .height(42.dp)
+            .heightIn(min = 50.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(bg)
             .border(1.dp, borderColor, RoundedCornerShape(10.dp))
             .clickable { onClick() }
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(

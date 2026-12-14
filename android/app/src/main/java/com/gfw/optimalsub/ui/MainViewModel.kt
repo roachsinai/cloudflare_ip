@@ -31,11 +31,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val progress = app.cfstRunner.progress
     val serverStatus = app.localSubServer.status
 
-    private val _pendingVpnDialog = MutableStateFlow<PendingOptimizeRequest?>(null)
-    val pendingVpnDialog: StateFlow<PendingOptimizeRequest?> = _pendingVpnDialog.asStateFlow()
-
-    private val _pendingNetworkMismatchDialog = MutableStateFlow<PendingOptimizeRequest?>(null)
-    val pendingNetworkMismatchDialog: StateFlow<PendingOptimizeRequest?> = _pendingNetworkMismatchDialog.asStateFlow()
+    private val _pendingConfirmDialog = MutableStateFlow<PendingOptimizeRequest?>(null)
+    val pendingConfirmDialog: StateFlow<PendingOptimizeRequest?> = _pendingConfirmDialog.asStateFlow()
 
     private val _updatingIpRanges = MutableStateFlow(false)
     val updatingIpRanges: StateFlow<Boolean> = _updatingIpRanges.asStateFlow()
@@ -50,7 +47,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.networkMonitor.refresh()
     }
 
-    /** 用户点击「开始优选」或「强制全量」 */
+    /** 用户点击「开始优选」或「强制全量」：统一弹出一次优选确认弹窗 */
     fun requestOptimize(forceFull: Boolean) {
         app.networkMonitor.refresh()
         val net = app.networkMonitor.inspectNow()
@@ -58,49 +55,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             app.logRepo.error(LogCategory.NETWORK, "当前无网络连接，无法测速")
             return
         }
-        val selectedProfile = app.stateRepo.current.activeProfile
-        if (selectedProfile != net.detectedProfile) {
-            _pendingNetworkMismatchDialog.value = PendingOptimizeRequest(forceFull = forceFull)
-            return
-        }
-        proceedAfterMismatchCheck(forceFull)
+        _pendingConfirmDialog.value = PendingOptimizeRequest(forceFull = forceFull)
     }
 
-    fun dismissNetworkMismatchDialog() {
-        _pendingNetworkMismatchDialog.value = null
+    fun dismissConfirmDialog() {
+        _pendingConfirmDialog.value = null
     }
 
-    fun confirmOptimizeCurrentPhysicalNetwork() {
-        val req = _pendingNetworkMismatchDialog.value ?: return
-        _pendingNetworkMismatchDialog.value = null
-        proceedAfterMismatchCheck(req.forceFull)
-    }
-
-    private fun proceedAfterMismatchCheck(forceFull: Boolean) {
-        app.networkMonitor.refresh()
-        val net = app.networkMonitor.inspectNow()
-        if (net.vpnStatus == VpnStatus.ROUTED_THROUGH_VPN) {
-            _pendingVpnDialog.value = PendingOptimizeRequest(forceFull = forceFull)
-            return
-        }
-        startOptimizeDirect(forceFull)
-    }
-
-    fun dismissVpnDialog() {
-        _pendingVpnDialog.value = null
-    }
-
-    /** 弹窗选择「忽略并继续」 */
-    fun confirmOptimizeIgnoreVpn() {
-        val req = _pendingVpnDialog.value ?: return
-        _pendingVpnDialog.value = null
+    /** 确认弹窗直接开始测速（直连就绪，或用户选择忽略 VPN 直接测） */
+    fun confirmStartOptimizeDirect() {
+        val req = _pendingConfirmDialog.value ?: return
+        _pendingConfirmDialog.value = null
         startOptimizeDirect(req.forceFull)
     }
 
-    /** 弹窗选择「停止 Clash 并开始优选」 */
+    /** 确认弹窗选择「停止 Clash 并测速」 */
     fun stopClashAndOptimize(caller: Context) {
-        val req = _pendingVpnDialog.value ?: return
-        _pendingVpnDialog.value = null
+        val req = _pendingConfirmDialog.value ?: return
+        _pendingConfirmDialog.value = null
         if (_waitingVpnStop.value) return
 
         viewModelScope.launch {
