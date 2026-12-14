@@ -50,6 +50,8 @@ fun SettingsScreen(viewModel: MainViewModel) {
     var seedCount by remember(cfg) { mutableStateOf(cfg.seedCount.toString()) }
     var seedMaxLatency by remember(cfg) { mutableStateOf(cfg.seedMaxLatencyMs.toString()) }
     var seedMinSpeed by remember(cfg) { mutableStateOf(cfg.seedMinSpeedMb.toString()) }
+    var seedMaxLoss by remember(cfg) { mutableStateOf(cfg.seedMaxLossRate.toString()) }
+    var maxLoss by remember(cfg) { mutableStateOf(cfg.maxLossRate.toString()) }
     var extraArgs by remember(cfg) { mutableStateOf(cfg.cfstExtraArgs) }
     var upstreamProxy by remember(cfg) { mutableStateOf(cfg.upstreamProxy) }
     var cacheSeconds by remember(cfg) { mutableStateOf(cfg.upstreamCacheSeconds.toString()) }
@@ -242,7 +244,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 modifier = Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("两步测速 · 种子池门槛", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text("两步测速 · 种子池与丢包门槛", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -270,6 +272,30 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         modifier = Modifier.weight(1f),
                     )
                 }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = seedMaxLoss,
+                        onValueChange = { seedMaxLoss = it },
+                        label = { Text("种子丢包上限(0=零丢包)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = maxLoss,
+                        onValueChange = { maxLoss = it },
+                        label = { Text("全量丢包上限(-tlr)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Text(
+                    text = "选优按综合有效速度 = 速度 × (1 - 丢包率)² 排序；种子轮全未达标时自动回退全量并换血种子池。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 
@@ -283,6 +309,8 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     seedCount = seedCount.toIntOrNull() ?: 10,
                     seedMaxLatencyMs = seedMaxLatency.toIntOrNull() ?: 400,
                     seedMinSpeedMb = seedMinSpeed.toDoubleOrNull() ?: 2.0,
+                    seedMaxLossRate = (seedMaxLoss.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 1.0),
+                    maxLossRate = (maxLoss.toDoubleOrNull() ?: 0.25).coerceIn(0.0, 1.0),
                     pingCount = pingCount.toIntOrNull() ?: 4,
                     downloadCount = downloadCount.toIntOrNull() ?: 5,
                     downloadTimeSec = downloadTime.toIntOrNull() ?: 5,

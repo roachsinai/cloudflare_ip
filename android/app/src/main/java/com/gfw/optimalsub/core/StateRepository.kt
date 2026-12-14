@@ -35,9 +35,22 @@ data class CfstResultRow(
     val speedValue: Double
         get() = speedMb.toDoubleOrNull() ?: 0.0
 
+    val lossValue: Double
+        get() = (loss.toDoubleOrNull() ?: 1.0).coerceIn(0.0, 1.0)
+
+    val latencyValue: Double
+        get() = latencyMs.toDoubleOrNull() ?: 99999.0
+
+    /** 综合有效速度 = 下载速度 * (1 - 丢包率)^2 */
+    val effectiveSpeed: Double
+        get() = speedValue * (1.0 - lossValue) * (1.0 - lossValue)
+
     fun formatSummary(): String {
         val regionPart = if (region.isNotBlank() && region != "N/A") " $region" else ""
-        return "$ip  延迟 ${latencyMs}ms  速度 ${speedMb}MB/s  丢包 $loss$regionPart"
+        val effPart = if (lossValue > 0.0 && speedValue > 0.0) {
+            String.format(java.util.Locale.US, " 有效 %.2f", effectiveSpeed)
+        } else ""
+        return "$ip  延迟 ${latencyMs}ms  速度 ${speedMb}MB/s  丢包 $loss$effPart$regionPart"
     }
 }
 
@@ -46,6 +59,7 @@ data class ProfileOptimizeState(
     val bestIp: String = "",
     val bestLatency: String = "",
     val bestSpeed: String = "",
+    val bestLoss: String = "",
     val bestRegion: String = "",
     val updatedAtMs: Long = 0L,
     val lastStartedAtMs: Long = 0L,
@@ -76,6 +90,7 @@ data class OptimizeState(
     val bestIp: String get() = current.bestIp
     val bestLatency: String get() = current.bestLatency
     val bestSpeed: String get() = current.bestSpeed
+    val bestLoss: String get() = current.bestLoss
     val bestRegion: String get() = current.bestRegion
     val updatedAtMs: Long get() = current.updatedAtMs
     val lastStartedAtMs: Long get() = current.lastStartedAtMs
@@ -230,6 +245,7 @@ class StateRepository(context: Context) {
             bestIp = bestIp,
             bestLatency = bestRow?.takeIf { it.ip == bestIp }?.latencyMs.orEmpty(),
             bestSpeed = bestRow?.takeIf { it.ip == bestIp }?.speedMb.orEmpty(),
+            bestLoss = bestRow?.takeIf { it.ip == bestIp }?.loss.orEmpty(),
             bestRegion = bestRow?.takeIf { it.ip == bestIp }?.region.orEmpty(),
             updatedAtMs = meta?.optLong("updated_at_ms", 0L) ?: 0L,
             lastStartedAtMs = meta?.optLong("last_started_at_ms", 0L) ?: 0L,
@@ -292,15 +308,17 @@ class StateRepository(context: Context) {
         roundType: String,
         seedCapacity: Int,
         performers: List<String>,
+        replaceSeeds: Boolean = false,
     ): List<String> {
         synchronized(lock) {
             val now = System.currentTimeMillis()
-            val updatedSeeds = refreshSeedsLocked(profile, performers, seedCapacity)
+            val updatedSeeds = refreshSeedsLocked(profile, performers, seedCapacity, replaceSeeds)
             val cur = _state.value
             val updatedProfile = cur.profileState(profile).copy(
                 bestIp = bestRow.ip,
                 bestLatency = bestRow.latencyMs,
                 bestSpeed = bestRow.speedMb,
+                bestLoss = bestRow.loss,
                 bestRegion = bestRow.region,
                 updatedAtMs = now,
                 lastFinishedAtMs = now,
@@ -337,6 +355,7 @@ class StateRepository(context: Context) {
                 bestIp = row.ip,
                 bestLatency = row.latencyMs,
                 bestSpeed = row.speedMb,
+                bestLoss = row.loss,
                 bestRegion = row.region,
                 updatedAtMs = now,
                 lastRound = "manual",
@@ -400,7 +419,14 @@ class StateRepository(context: Context) {
             }
         } catch (_: Exception) {
         }
-        return rows
+        // 按综合有效速度 = 速度*(1-丢包率)^2 降序重排（有下载速度的排前面，同分比丢包和延迟）
+        val sorted = rows.sortedWith(
+            compareBy<CfstResultRow> { if (it.speedValue > 0.0) 0 else 1 }
+                .thenByDescending { it.effectiveSpeed }
+                .thenBy { it.lossValue }
+                .thenBy { it.latencyValue }
+        )
+        return sorted.mapIndexed { idx, row -> row.copy(rank = idx + 1) }
     }
 
     fun loadSeeds(profile: NetworkProfile): List<String> {
@@ -422,15 +448,24 @@ class StateRepository(context: Context) {
         }.getOrDefault(0)
     }
 
-    private fun refreshSeedsLocked(profile: NetworkProfile, performers: List<String>, capacity: Int): List<String> {
+    private fun refreshSeedsLocked(
+        profile: NetworkProfile,
+        performers: List<String>,
+        capacity: Int,
+        replace: Boolean = false,
+    ): List<String> {
         if (capacity <= 0) {
             saveSeedsLocked(profile, emptyList())
             return emptyList()
         }
         val existing = loadSeeds(profile)
-        val perfSet = performers.toSet()
-        val rest = existing.filterNot { it in perfSet }
-        val merged = (rest + performers.distinct()).takeLast(capacity)
+        val merged = if (replace) {
+            performers.distinct().take(capacity)
+        } else {
+            val perfSet = performers.toSet()
+            val rest = existing.filterNot { it in perfSet }
+            (rest + performers.distinct()).takeLast(capacity)
+        }
         if (merged != existing) {
             saveSeedsLocked(profile, merged)
         }

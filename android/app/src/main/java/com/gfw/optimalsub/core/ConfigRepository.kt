@@ -13,6 +13,8 @@ data class AppConfig(
     val seedCount: Int = 10,
     val seedMaxLatencyMs: Int = 400,
     val seedMinSpeedMb: Double = 2.0,
+    val seedMaxLossRate: Double = 0.0,
+    val maxLossRate: Double = 0.25,
     val pingCount: Int = 4,
     val downloadCount: Int = 5,
     val downloadTimeSec: Int = 5,
@@ -53,6 +55,8 @@ class ConfigRepository(context: Context) {
             seedCount = prefs.getInt(KEY_SEED_COUNT, 10).coerceIn(0, 50),
             seedMaxLatencyMs = prefs.getInt(KEY_SEED_MAX_LATENCY, 400).coerceIn(50, 5000),
             seedMinSpeedMb = prefs.getFloat(KEY_SEED_MIN_SPEED, 2.0f).toDouble().coerceAtLeast(0.0),
+            seedMaxLossRate = prefs.getFloat(KEY_SEED_MAX_LOSS, 0.0f).toDouble().coerceIn(0.0, 1.0),
+            maxLossRate = prefs.getFloat(KEY_MAX_LOSS, 0.25f).toDouble().coerceIn(0.0, 1.0),
             pingCount = prefs.getInt(KEY_PING_COUNT, 4).coerceIn(1, 20),
             downloadCount = prefs.getInt(KEY_DOWNLOAD_COUNT, 5).coerceIn(1, 30),
             downloadTimeSec = prefs.getInt(KEY_DOWNLOAD_TIME, 5).coerceIn(2, 30),
@@ -77,6 +81,8 @@ class ConfigRepository(context: Context) {
             .putInt(KEY_SEED_COUNT, cfg.seedCount.coerceIn(0, 50))
             .putInt(KEY_SEED_MAX_LATENCY, cfg.seedMaxLatencyMs.coerceIn(50, 5000))
             .putFloat(KEY_SEED_MIN_SPEED, cfg.seedMinSpeedMb.toFloat().coerceAtLeast(0f))
+            .putFloat(KEY_SEED_MAX_LOSS, cfg.seedMaxLossRate.toFloat().coerceIn(0f, 1f))
+            .putFloat(KEY_MAX_LOSS, cfg.maxLossRate.toFloat().coerceIn(0f, 1f))
             .putInt(KEY_PING_COUNT, cfg.pingCount.coerceIn(1, 20))
             .putInt(KEY_DOWNLOAD_COUNT, cfg.downloadCount.coerceIn(1, 30))
             .putInt(KEY_DOWNLOAD_TIME, cfg.downloadTimeSec.coerceIn(2, 30))
@@ -97,6 +103,8 @@ class ConfigRepository(context: Context) {
         private const val KEY_SEED_COUNT = "seed_count"
         private const val KEY_SEED_MAX_LATENCY = "seed_max_latency_ms"
         private const val KEY_SEED_MIN_SPEED = "seed_min_speed_mb"
+        private const val KEY_SEED_MAX_LOSS = "seed_max_loss_rate"
+        private const val KEY_MAX_LOSS = "max_loss_rate"
         private const val KEY_PING_COUNT = "ping_count"
         private const val KEY_DOWNLOAD_COUNT = "download_count"
         private const val KEY_DOWNLOAD_TIME = "download_time_sec"

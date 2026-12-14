@@ -127,27 +127,35 @@ class CfstRunner(
             )
 
             // 第一步：种子轮
+            var seedRoundFailed = false
             if (!forceFull && cfg.seedCount > 0 && seeds.isNotEmpty()) {
                 logRepo.info(
                     LogCategory.SEED,
-                    "[${targetProfile.label}] 进入种子轮：测试 ${seeds.size} 个历史优选 IP（延迟 <= ${cfg.seedMaxLatencyMs}ms 且 速度 >= ${cfg.seedMinSpeedMb} MB/s）"
+                    "[${targetProfile.label}] 进入种子轮：测试 ${seeds.size} 个历史优选 IP（延迟 <= ${cfg.seedMaxLatencyMs}ms，速度 >= ${cfg.seedMinSpeedMb} MB/s，丢包 <= ${cfg.seedMaxLossRate}）"
                 )
                 val seedCmd = buildCommand(bin, cfg, seedIps = seeds)
                 when (val outcome = executeCfstProcess(seedCmd, targetProfile, isSeedRound = true)) {
                     is ProcessOutcome.Success -> {
-                        val performers = outcome.rows.map { it.ip }
-                        val pool = stateRepo.commitRoundSuccess(
-                            profile = targetProfile,
-                            bestRow = outcome.best,
-                            rows = outcome.rows,
-                            roundType = "seed",
-                            seedCapacity = cfg.seedCount,
-                            performers = performers,
-                        )
-                        val elapsedSec = (System.currentTimeMillis() - startMs) / 1000
-                        logTopResults(targetProfile, outcome.rows, "种子轮命中", outcome.best.ip, elapsedSec)
-                        logRepo.info(LogCategory.SEED, "[${targetProfile.label}] 种子池已刷新：达标 ${performers.size} 个，当前 ${pool.size}/${cfg.seedCount}")
-                        return@withContext true
+                        val performers = outcome.rows
+                            .filter { it.lossValue <= cfg.seedMaxLossRate }
+                            .map { it.ip }
+                        if (performers.isNotEmpty()) {
+                            val pool = stateRepo.commitRoundSuccess(
+                                profile = targetProfile,
+                                bestRow = outcome.best,
+                                rows = outcome.rows,
+                                roundType = "seed",
+                                seedCapacity = cfg.seedCount,
+                                performers = performers,
+                                replaceSeeds = false,
+                            )
+                            val elapsedSec = (System.currentTimeMillis() - startMs) / 1000
+                            logTopResults(targetProfile, outcome.rows, "种子轮命中", outcome.best.ip, elapsedSec)
+                            logRepo.info(LogCategory.SEED, "[${targetProfile.label}] 种子池已刷新：达标 ${performers.size} 个，当前 ${pool.size}/${cfg.seedCount}")
+                            return@withContext true
+                        }
+                        seedRoundFailed = true
+                        logRepo.warn(LogCategory.SEED, "[${targetProfile.label}] 种子轮结果丢包率超标（>${cfg.seedMaxLossRate}），自动转入全量测速")
                     }
 
                     is ProcessOutcome.Cancelled -> {
@@ -157,10 +165,12 @@ class CfstRunner(
                     }
 
                     is ProcessOutcome.NoResult -> {
-                        logRepo.warn(LogCategory.SEED, "[${targetProfile.label}] 种子轮 ${seeds.size} 个 IP 均未达标，自动转入全量测速")
+                        seedRoundFailed = true
+                        logRepo.warn(LogCategory.SEED, "[${targetProfile.label}] 种子轮 ${seeds.size} 个 IP 均未达标（延迟/速度/丢包），自动转入全量测速")
                     }
 
                     is ProcessOutcome.Failure -> {
+                        seedRoundFailed = true
                         logRepo.warn(LogCategory.SEED, "[${targetProfile.label}] 种子轮异常（${outcome.message}），转入全量测速")
                     }
                 }
@@ -174,22 +184,38 @@ class CfstRunner(
             }
 
             // 第二步：全量轮
-            logRepo.info(LogCategory.CFST, "[${targetProfile.label}] 进入全量测速（IP 段数: ${stateRepo.current.ipRangeCount}，端口 ${cfg.effectiveTestPort}）")
+            logRepo.info(
+                LogCategory.CFST,
+                "[${targetProfile.label}] 进入全量测速（IP 段数: ${stateRepo.current.ipRangeCount}，端口 ${cfg.effectiveTestPort}，丢包上限 ${cfg.maxLossRate}）"
+            )
             val fullCmd = buildCommand(bin, cfg, seedIps = null)
             when (val outcome = executeCfstProcess(fullCmd, targetProfile, isSeedRound = false)) {
                 is ProcessOutcome.Success -> {
-                    val ranked = outcome.rows.filter { it.speedValue > 0.0 }.map { it.ip }
+                    val rankedClean = outcome.rows
+                        .filter { it.speedValue > 0.0 && it.lossValue <= cfg.seedMaxLossRate }
+                        .map { it.ip }
                     val pool = stateRepo.commitRoundSuccess(
                         profile = targetProfile,
                         bestRow = outcome.best,
                         rows = outcome.rows,
                         roundType = "full",
                         seedCapacity = cfg.seedCount,
-                        performers = ranked,
+                        performers = rankedClean,
+                        replaceSeeds = seedRoundFailed,
                     )
                     val elapsedSec = (System.currentTimeMillis() - startMs) / 1000
                     logTopResults(targetProfile, outcome.rows, "全量轮完成", outcome.best.ip, elapsedSec)
-                    logRepo.info(LogCategory.SEED, "[${targetProfile.label}] 种子池已更新：新入选 ${ranked.size} 个，当前 ${pool.size}/${cfg.seedCount}")
+                    if (seedRoundFailed) {
+                        logRepo.info(
+                            LogCategory.SEED,
+                            "[${targetProfile.label}] 种子池已换血：淘汰旧失效种子，新入选 ${rankedClean.size} 个（丢包<=${cfg.seedMaxLossRate}），当前 ${pool.size}/${cfg.seedCount}"
+                        )
+                    } else {
+                        logRepo.info(
+                            LogCategory.SEED,
+                            "[${targetProfile.label}] 种子池已更新：新入选 ${rankedClean.size} 个（丢包<=${cfg.seedMaxLossRate}），当前 ${pool.size}/${cfg.seedCount}"
+                        )
+                    }
                     true
                 }
 
@@ -271,9 +297,13 @@ class CfstRunner(
                 "-ip", seedIps.joinToString(","),
                 "-tl", cfg.seedMaxLatencyMs.toString(),
                 "-sl", cfg.seedMinSpeedMb.toString(),
+                "-tlr", cfg.seedMaxLossRate.toString(),
             )
-        } else if (stateRepo.ipListFile.exists()) {
-            cmd += listOf("-f", stateRepo.ipListFile.absolutePath)
+        } else {
+            if (stateRepo.ipListFile.exists()) {
+                cmd += listOf("-f", stateRepo.ipListFile.absolutePath)
+            }
+            cmd += listOf("-tlr", cfg.maxLossRate.toString())
         }
         val extra = splitArgs(cfg.cfstExtraArgs)
         if (extra.isNotEmpty()) {

@@ -142,7 +142,7 @@ fun HomeScreen(viewModel: MainViewModel) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("• 实际测速网络：${physicalProfile.label}（结果将写入【${physicalProfile.label}】档案）")
-                    Text("• 测速方式：$modeDesc，端口 ${cfg.effectiveTestPort}")
+                    Text("• 测速方式：$modeDesc，端口 ${cfg.effectiveTestPort}（丢包上限：种子 ${cfg.seedMaxLossRate} / 全量 ${cfg.maxLossRate}）")
                     if (selectedProfile != physicalProfile) {
                         Text(
                             text = "• 提醒：当前卡片选的是【${selectedProfile.label}】，如需测【${selectedProfile.label}】请先切换手机网络后再测。",
@@ -322,6 +322,10 @@ fun HomeScreen(viewModel: MainViewModel) {
                     if (optState.bestSpeed.isNotEmpty()) {
                         if (isNotEmpty()) append("  ·  ")
                         append("速度 ${optState.bestSpeed}MB/s")
+                    }
+                    if (optState.bestLoss.isNotEmpty()) {
+                        if (isNotEmpty()) append("  ·  ")
+                        append("丢包 ${optState.bestLoss}")
                     }
                     if (optState.bestRegion.isNotEmpty() && optState.bestRegion != "N/A") {
                         if (isNotEmpty()) append("  ·  ")
