@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import com.gfw.optimalsub.core.NetworkProfile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,6 +20,7 @@ data class NetworkSnapshot(
     val hasNetwork: Boolean = false,
     val transportLabel: String = "未知",
     val vpnStatus: VpnStatus = VpnStatus.DIRECT_NO_VPN,
+    val detectedProfile: NetworkProfile = NetworkProfile.WIFI,
 ) {
     val isDirectReady: Boolean
         get() = hasNetwork && vpnStatus != VpnStatus.ROUTED_THROUGH_VPN
@@ -95,10 +97,19 @@ class NetworkMonitor(context: Context) {
             else -> VpnStatus.DIRECT_NO_VPN
         }
 
+        val detectedProfile = if (physicalCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true &&
+            physicalCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true
+        ) {
+            NetworkProfile.CELLULAR
+        } else {
+            NetworkProfile.WIFI
+        }
+
         return NetworkSnapshot(
             hasNetwork = hasNetwork,
             transportLabel = transportLabel,
             vpnStatus = vpnStatus,
+            detectedProfile = detectedProfile,
         )
     }
 }

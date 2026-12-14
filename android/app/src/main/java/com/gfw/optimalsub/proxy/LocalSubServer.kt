@@ -3,6 +3,7 @@ package com.gfw.optimalsub.proxy
 import com.gfw.optimalsub.core.ConfigRepository
 import com.gfw.optimalsub.core.LogCategory
 import com.gfw.optimalsub.core.LogRepository
+import com.gfw.optimalsub.core.NetworkProfile
 import com.gfw.optimalsub.core.StateRepository
 import com.gfw.optimalsub.engine.CfstRunner
 import kotlinx.coroutines.CoroutineScope
@@ -147,14 +148,15 @@ class LocalSubServer(
 
                 val pathOnly = rawTarget.substringBefore('?').trimEnd('/').ifEmpty { "/" }
                 val query = rawTarget.substringAfter('?', "")
+                val profile = resolveProfile(query)
                 val isHead = method == "HEAD"
 
                 when (pathOnly) {
-                    "/sub" -> handleSub(output, headers["user-agent"].orEmpty(), isHead)
+                    "/sub" -> handleSub(output, headers["user-agent"].orEmpty(), profile, isHead)
                     "/", "/status" -> handleStatus(output, isHead)
-                    "/best" -> handleBest(output, isHead)
-                    "/ip" -> handleIp(output, query, isHead)
-                    "/result.csv" -> handleResultCsv(output, isHead)
+                    "/best" -> handleBest(output, profile, isHead)
+                    "/ip" -> handleIp(output, profile, isHead)
+                    "/result.csv" -> handleResultCsv(output, profile, isHead)
                     else -> sendJson(
                         output,
                         404,
@@ -170,19 +172,36 @@ class LocalSubServer(
         }
     }
 
-    private fun handleSub(output: BufferedOutputStream, userAgent: String, isHead: Boolean) {
+    private fun resolveProfile(query: String): NetworkProfile {
+        if (query.isNotEmpty()) {
+            query.split('&').forEach { pair ->
+                val eq = pair.indexOf('=')
+                if (eq > 0 && pair.substring(0, eq).equals("profile", ignoreCase = true)) {
+                    NetworkProfile.fromId(pair.substring(eq + 1))?.let { return it }
+                }
+            }
+        }
+        return stateRepo.current.activeProfile
+    }
+
+    private fun handleSub(
+        output: BufferedOutputStream,
+        userAgent: String,
+        profile: NetworkProfile,
+        isHead: Boolean,
+    ) {
         val cfg = configRepo.current
         val startMs = System.currentTimeMillis()
         val upstream = try {
-            upstreamFetcher.fetch(userAgent)
+            upstreamFetcher.fetch(userAgent, profile)
         } catch (e: Exception) {
             val msg = "上游订阅获取失败: ${e.message}"
-            logRepo.error(LogCategory.SUB, "/sub 拉取失败: ${e.message}")
+            logRepo.error(LogCategory.SUB, "/sub[${profile.label}] 拉取失败: ${e.message}")
             sendText(output, 502, "Bad Gateway", msg, isHead = isHead)
             return
         }
 
-        val bestIp = stateRepo.current.bestIp
+        val bestIp = stateRepo.current.profileState(profile).bestIp
         val origIp = cfg.effectiveOrigIp
         var bodyBytes = upstream.body
         var replaced = false
@@ -219,17 +238,32 @@ class LocalSubServer(
 
         val costMs = System.currentTimeMillis() - startMs
         val cacheTag = if (upstream.fromCache) "缓存命中" else "方式=${upstream.method}"
-        val ipTag = if (replaced) "$origIp → $bestIp" else (bestIp.ifEmpty { "尚无优选，透传原IP" })
+        val ipTag = if (replaced) "$origIp → $bestIp" else (bestIp.ifEmpty { "该档案尚无优选，透传原IP" })
         logRepo.success(
             LogCategory.SUB,
-            "/sub 响应成功（$cacheTag，替换=$replaced，$ipTag，${bodyBytes.size}B，${costMs}ms）"
+            "/sub 响应成功（档案=${profile.label}，$cacheTag，替换=$replaced，$ipTag，${bodyBytes.size}B，${costMs}ms）"
         )
     }
 
     private fun handleStatus(output: BufferedOutputStream, isHead: Boolean) {
         val cfg = configRepo.current
         val s = stateRepo.current
+        fun profileJson(p: NetworkProfile): JSONObject {
+            val ps = s.profileState(p)
+            return JSONObject().apply {
+                put("best_ip", ps.bestIp)
+                put("latency_ms", ps.bestLatency)
+                put("speed_mb", ps.bestSpeed)
+                put("region", ps.bestRegion)
+                put("last_round", ps.lastRound)
+                put("updated_at_ms", ps.updatedAtMs)
+                put("last_error", ps.lastError)
+                put("seeds", JSONArray(ps.seeds))
+            }
+        }
         val json = JSONObject().apply {
+            put("active_profile", s.activeProfile.id)
+            put("auto_follow_network", s.autoFollowNetwork)
             put("best_ip", s.bestIp)
             put("orig_ip", cfg.effectiveOrigIp)
             put("test_port", cfg.effectiveTestPort)
@@ -242,23 +276,27 @@ class LocalSubServer(
             put("sub_url_for_clash", cfg.localSubUrl)
             put("seeds", JSONArray(s.seeds))
             put("seed_count", cfg.seedCount)
+            put("profiles", JSONObject().apply {
+                put(NetworkProfile.WIFI.id, profileJson(NetworkProfile.WIFI))
+                put(NetworkProfile.CELLULAR.id, profileJson(NetworkProfile.CELLULAR))
+            })
         }
         sendJson(output, 200, json, isHead)
     }
 
-    private fun handleBest(output: BufferedOutputStream, isHead: Boolean) {
-        val best = stateRepo.current.bestIp
+    private fun handleBest(output: BufferedOutputStream, profile: NetworkProfile, isHead: Boolean) {
+        val best = stateRepo.current.profileState(profile).bestIp
         if (best.isNotEmpty()) {
             sendText(output, 200, "OK", best, isHead = isHead)
         } else {
-            sendText(output, 503, "Service Unavailable", "尚无优选结果", isHead = isHead)
+            sendText(output, 503, "Service Unavailable", "${profile.label} 档案尚无优选结果", isHead = isHead)
         }
     }
 
-    private fun handleIp(output: BufferedOutputStream, query: String, isHead: Boolean) {
-        val s = stateRepo.current
+    private fun handleIp(output: BufferedOutputStream, profile: NetworkProfile, isHead: Boolean) {
+        val ps = stateRepo.current.profileState(profile)
         val rowsArray = JSONArray()
-        s.resultRows.forEach { row ->
+        ps.resultRows.forEach { row ->
             rowsArray.put(JSONObject().apply {
                 put("rank", row.rank)
                 put("ip", row.ip)
@@ -269,19 +307,20 @@ class LocalSubServer(
             })
         }
         val json = JSONObject().apply {
-            put("best_ip", s.bestIp)
+            put("profile", profile.id)
+            put("best_ip", ps.bestIp)
             put("running", cfstRunner.isRunning)
-            put("round_type", s.lastRound)
-            put("count", s.resultRows.size)
+            put("round_type", ps.lastRound)
+            put("count", ps.resultRows.size)
             put("rows", rowsArray)
         }
         sendJson(output, 200, json, isHead)
     }
 
-    private fun handleResultCsv(output: BufferedOutputStream, isHead: Boolean) {
-        val file = stateRepo.resultFile
+    private fun handleResultCsv(output: BufferedOutputStream, profile: NetworkProfile, isHead: Boolean) {
+        val file = stateRepo.resultFile(profile)
         if (!file.exists()) {
-            sendText(output, 404, "Not Found", "尚未生成", isHead = isHead)
+            sendText(output, 404, "Not Found", "${profile.label} 档案尚未生成测速结果", isHead = isHead)
             return
         }
         sendBytes(output, 200, "OK", file.readBytes(), "text/csv; charset=utf-8", isHead = isHead)

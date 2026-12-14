@@ -33,6 +33,7 @@ class OptimalSubService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var optimizeJob: Job? = null
     private var progressObserverJob: Job? = null
+    private var stateObserverJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var isForegroundStarted = false
 
@@ -46,6 +47,7 @@ class OptimalSubService : Service() {
         // 必须在 onCreate / onStartCommand 最早时机立即进入前台，防止 Android 12+ / 16 抛出 ForegroundServiceDidNotStartInTimeException
         ensureForeground(buildNotification("CF 优选订阅", "服务准备中..."))
         observeProgress()
+        observeStateForNotification()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -84,6 +86,7 @@ class OptimalSubService : Service() {
     override fun onDestroy() {
         releaseWakeLock()
         progressObserverJob?.cancel()
+        stateObserverJob?.cancel()
         serviceScope.cancel()
         isForegroundStarted = false
         isServiceAlive = false
@@ -122,12 +125,23 @@ class OptimalSubService : Service() {
                 if (p.running) {
                     val content = if (p.detailText.isNotEmpty()) p.detailText else "正在测速..."
                     updateNotification(
-                        title = p.phase.label,
+                        title = "[${p.targetProfile.label}] ${p.phase.label}",
                         text = content,
                         progress = if (p.total > 0) p.current else -1,
                         max = p.total,
                         showStopOptimize = true,
                     )
+                }
+            }
+        }
+    }
+
+    private fun observeStateForNotification() {
+        stateObserverJob = serviceScope.launch {
+            app.stateRepo.state.collectLatest {
+                val testing = (optimizeJob?.isActive == true) || app.cfstRunner.isRunning
+                if (!testing && app.localSubServer.isRunning) {
+                    refreshNotificationAndLifecycle()
                 }
             }
         }
@@ -145,10 +159,11 @@ class OptimalSubService : Service() {
             return
         }
         if (!testing && serving) {
-            val best = app.stateRepo.current.bestIp.ifEmpty { "尚未优选" }
+            val s = app.stateRepo.current
+            val best = s.bestIp.ifEmpty { "尚未优选" }
             val port = app.localSubServer.status.value.port
             updateNotification(
-                title = "本地订阅服务运行中 (:$port)",
+                title = "本地订阅服务运行中 (:$port · ${s.activeProfile.label})",
                 text = "当前优选 IP: $best · 可在 Clash 中刷新订阅",
                 showStopOptimize = false,
             )

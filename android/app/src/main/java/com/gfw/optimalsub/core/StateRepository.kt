@@ -7,6 +7,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.File
 
+enum class NetworkProfile(val id: String, val label: String) {
+    WIFI("wifi", "Wi-Fi"),
+    CELLULAR("cellular", "移动网络");
+
+    companion object {
+        fun fromId(raw: String?): NetworkProfile? {
+            return when (raw?.trim()?.lowercase()) {
+                "wifi", "wlan" -> WIFI
+                "cellular", "mobile", "4g", "5g" -> CELLULAR
+                else -> null
+            }
+        }
+    }
+}
+
 data class CfstResultRow(
     val rank: Int,
     val ip: String,
@@ -26,7 +41,8 @@ data class CfstResultRow(
     }
 }
 
-data class OptimizeState(
+data class ProfileOptimizeState(
+    val profile: NetworkProfile,
     val bestIp: String = "",
     val bestLatency: String = "",
     val bestSpeed: String = "",
@@ -37,22 +53,56 @@ data class OptimizeState(
     val lastError: String = "",
     val lastRound: String = "", // "seed" | "full" | "manual"
     val lastReason: String = "",
-    val fetchMethod: String = "", // "cf_ip" | "direct" | "proxy"
     val seeds: List<String> = emptyList(),
     val resultRows: List<CfstResultRow> = emptyList(),
-    val ipRangeCount: Int = 0,
 )
 
-class StateRepository(private val context: Context) {
+data class OptimizeState(
+    val activeProfile: NetworkProfile = NetworkProfile.WIFI,
+    val autoFollowNetwork: Boolean = false,
+    val fetchMethod: String = "", // "cf_ip" | "direct" | "proxy"
+    val ipRangeCount: Int = 0,
+    val wifi: ProfileOptimizeState = ProfileOptimizeState(NetworkProfile.WIFI),
+    val cellular: ProfileOptimizeState = ProfileOptimizeState(NetworkProfile.CELLULAR),
+) {
+    fun profileState(profile: NetworkProfile): ProfileOptimizeState = when (profile) {
+        NetworkProfile.WIFI -> wifi
+        NetworkProfile.CELLULAR -> cellular
+    }
+
+    val current: ProfileOptimizeState
+        get() = profileState(activeProfile)
+
+    val bestIp: String get() = current.bestIp
+    val bestLatency: String get() = current.bestLatency
+    val bestSpeed: String get() = current.bestSpeed
+    val bestRegion: String get() = current.bestRegion
+    val updatedAtMs: Long get() = current.updatedAtMs
+    val lastStartedAtMs: Long get() = current.lastStartedAtMs
+    val lastFinishedAtMs: Long get() = current.lastFinishedAtMs
+    val lastError: String get() = current.lastError
+    val lastRound: String get() = current.lastRound
+    val lastReason: String get() = current.lastReason
+    val seeds: List<String> get() = current.seeds
+    val resultRows: List<CfstResultRow> get() = current.resultRows
+}
+
+class StateRepository(context: Context) {
     private val appContext = context.applicationContext
     val workDir: File = File(appContext.filesDir, "optimal_ip").apply { mkdirs() }
-    val stateFile: File = File(workDir, "state.json")
-    val bestIpFile: File = File(workDir, "best_ip.txt")
-    val resultFile: File = File(workDir, "result.csv")
+    private val profilesStateFile: File = File(workDir, "profiles_state.json")
+    private val legacyStateFile: File = File(workDir, "state.json")
+    private val legacyBestIpFile: File = File(workDir, "best_ip.txt")
+    private val legacyResultFile: File = File(workDir, "result.csv")
+    private val legacySeedFile: File = File(workDir, "seed_ips.txt")
+
     val resultTmpFile: File = File(workDir, "result.csv.tmp")
     val ipListFile: File = File(workDir, "ip.txt")
-    val seedFile: File = File(workDir, "seed_ips.txt")
     val caCertFile: File = File(workDir, "cacert.pem")
+
+    fun resultFile(profile: NetworkProfile): File = File(workDir, "result_${profile.id}.csv")
+    fun seedFile(profile: NetworkProfile): File = File(workDir, "seed_ips_${profile.id}.txt")
+    fun bestIpFile(profile: NetworkProfile): File = File(workDir, "best_ip_${profile.id}.txt")
 
     private val lock = Any()
     private val _state = MutableStateFlow(OptimizeState())
@@ -63,6 +113,7 @@ class StateRepository(private val context: Context) {
 
     init {
         ensureBundledAssets()
+        migrateLegacyIfNeeded()
         reloadFromDisk()
     }
 
@@ -71,7 +122,6 @@ class StateRepository(private val context: Context) {
         if (!ipListFile.exists() || ipListFile.length() == 0L) {
             copyAssetIfPresent("ip.txt", ipListFile)
         }
-        // 每次启动若 cacert.pem 不存在或为空则释放，供 Go 二进制 SSL_CERT_FILE 使用
         if (!caCertFile.exists() || caCertFile.length() == 0L) {
             copyAssetIfPresent("cacert.pem", caCertFile)
         }
@@ -88,71 +138,155 @@ class StateRepository(private val context: Context) {
         }
     }
 
+    /** 将早期单档案 state.json / result.csv / seed_ips.txt 平滑迁移到 Wi-Fi 档案 */
+    private fun migrateLegacyIfNeeded() {
+        if (profilesStateFile.exists()) return
+        if (!legacyStateFile.exists() && !legacyResultFile.exists() && !legacySeedFile.exists()) return
+
+        synchronized(lock) {
+            try {
+                if (legacyResultFile.exists() && !resultFile(NetworkProfile.WIFI).exists()) {
+                    legacyResultFile.copyTo(resultFile(NetworkProfile.WIFI), overwrite = false)
+                }
+                if (legacySeedFile.exists() && !seedFile(NetworkProfile.WIFI).exists()) {
+                    legacySeedFile.copyTo(seedFile(NetworkProfile.WIFI), overwrite = false)
+                }
+                if (legacyBestIpFile.exists() && !bestIpFile(NetworkProfile.WIFI).exists()) {
+                    legacyBestIpFile.copyTo(bestIpFile(NetworkProfile.WIFI), overwrite = false)
+                }
+                val legacyObj = if (legacyStateFile.exists()) {
+                    runCatching { JSONObject(legacyStateFile.readText()) }.getOrNull()
+                } else null
+
+                val wifiMeta = JSONObject().apply {
+                    put("best_ip", legacyObj?.optString("best_ip", "").orEmpty())
+                    put("updated_at_ms", legacyObj?.optLong("updated_at_ms", 0L) ?: 0L)
+                    put("last_started_at_ms", legacyObj?.optLong("last_started_at_ms", 0L) ?: 0L)
+                    put("last_finished_at_ms", legacyObj?.optLong("last_finished_at_ms", 0L) ?: 0L)
+                    put("last_error", legacyObj?.optString("last_error", "").orEmpty())
+                    put("last_round", legacyObj?.optString("last_round", "").orEmpty())
+                    put("last_reason", legacyObj?.optString("last_reason", "").orEmpty())
+                }
+                val root = JSONObject().apply {
+                    put("active_profile", NetworkProfile.WIFI.id)
+                    put("auto_follow_network", false)
+                    put("fetch_method", legacyObj?.optString("fetch_method", "").orEmpty())
+                    put("profiles", JSONObject().apply {
+                        put(NetworkProfile.WIFI.id, wifiMeta)
+                        put(NetworkProfile.CELLULAR.id, JSONObject())
+                    })
+                }
+                profilesStateFile.writeText(root.toString(2))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun reloadFromDisk() {
         synchronized(lock) {
-            var bestIp = ""
-            var updatedAtMs = 0L
-            var lastStartedAtMs = 0L
-            var lastFinishedAtMs = 0L
-            var lastError = ""
-            var lastRound = ""
-            var lastReason = ""
+            var activeProfile = NetworkProfile.WIFI
+            var autoFollow = false
             var fetchMethod = ""
+            var profilesJson: JSONObject? = null
 
-            if (stateFile.exists()) {
+            if (profilesStateFile.exists()) {
                 try {
-                    val obj = JSONObject(stateFile.readText())
-                    bestIp = obj.optString("best_ip", "").trim()
-                    updatedAtMs = obj.optLong("updated_at_ms", 0L)
-                    lastStartedAtMs = obj.optLong("last_started_at_ms", 0L)
-                    lastFinishedAtMs = obj.optLong("last_finished_at_ms", 0L)
-                    lastError = obj.optString("last_error", "")
-                    lastRound = obj.optString("last_round", "")
-                    lastReason = obj.optString("last_reason", "")
+                    val obj = JSONObject(profilesStateFile.readText())
+                    activeProfile = NetworkProfile.fromId(obj.optString("active_profile")) ?: NetworkProfile.WIFI
+                    autoFollow = obj.optBoolean("auto_follow_network", false)
                     fetchMethod = obj.optString("fetch_method", "")
+                    profilesJson = obj.optJSONObject("profiles")
                 } catch (_: Exception) {
                 }
             }
-            if (bestIp.isEmpty() && bestIpFile.exists()) {
-                bestIp = runCatching { bestIpFile.readText().trim() }.getOrDefault("")
-            }
 
-            val rows = readResultRows()
-            val bestRow = rows.firstOrNull { it.ip == bestIp } ?: rows.firstOrNull()
-            val seeds = loadSeeds()
+            val wifiState = loadProfileState(NetworkProfile.WIFI, profilesJson?.optJSONObject(NetworkProfile.WIFI.id))
+            val cellularState = loadProfileState(NetworkProfile.CELLULAR, profilesJson?.optJSONObject(NetworkProfile.CELLULAR.id))
             val ipCount = countIpRanges()
 
             _state.value = OptimizeState(
-                bestIp = bestIp,
-                bestLatency = bestRow?.takeIf { it.ip == bestIp }?.latencyMs.orEmpty(),
-                bestSpeed = bestRow?.takeIf { it.ip == bestIp }?.speedMb.orEmpty(),
-                bestRegion = bestRow?.takeIf { it.ip == bestIp }?.region.orEmpty(),
-                updatedAtMs = updatedAtMs,
-                lastStartedAtMs = lastStartedAtMs,
-                lastFinishedAtMs = lastFinishedAtMs,
-                lastError = lastError,
-                lastRound = lastRound,
-                lastReason = lastReason,
+                activeProfile = activeProfile,
+                autoFollowNetwork = autoFollow,
                 fetchMethod = fetchMethod,
-                seeds = seeds,
-                resultRows = rows,
                 ipRangeCount = ipCount,
+                wifi = wifiState,
+                cellular = cellularState,
             )
         }
     }
 
-    fun markStarted(reason: String) {
+    private fun loadProfileState(profile: NetworkProfile, meta: JSONObject?): ProfileOptimizeState {
+        var bestIp = meta?.optString("best_ip", "")?.trim().orEmpty()
+        val bestFile = bestIpFile(profile)
+        if (bestIp.isEmpty() && bestFile.exists()) {
+            bestIp = runCatching { bestFile.readText().trim() }.getOrDefault("")
+        }
+        val rows = readResultRows(resultFile(profile))
+        val bestRow = rows.firstOrNull { it.ip == bestIp } ?: rows.firstOrNull()
+        val seeds = loadSeeds(profile)
+
+        return ProfileOptimizeState(
+            profile = profile,
+            bestIp = bestIp,
+            bestLatency = bestRow?.takeIf { it.ip == bestIp }?.latencyMs.orEmpty(),
+            bestSpeed = bestRow?.takeIf { it.ip == bestIp }?.speedMb.orEmpty(),
+            bestRegion = bestRow?.takeIf { it.ip == bestIp }?.region.orEmpty(),
+            updatedAtMs = meta?.optLong("updated_at_ms", 0L) ?: 0L,
+            lastStartedAtMs = meta?.optLong("last_started_at_ms", 0L) ?: 0L,
+            lastFinishedAtMs = meta?.optLong("last_finished_at_ms", 0L) ?: 0L,
+            lastError = meta?.optString("last_error", "").orEmpty(),
+            lastRound = meta?.optString("last_round", "").orEmpty(),
+            lastReason = meta?.optString("last_reason", "").orEmpty(),
+            seeds = seeds,
+            resultRows = rows,
+        )
+    }
+
+    fun selectActiveProfile(profile: NetworkProfile, disableAutoFollow: Boolean = false): Boolean {
         synchronized(lock) {
-            val next = _state.value.copy(
-                lastStartedAtMs = System.currentTimeMillis(),
-                lastReason = reason,
+            val cur = _state.value
+            val nextFollow = if (disableAutoFollow) false else cur.autoFollowNetwork
+            if (cur.activeProfile == profile && cur.autoFollowNetwork == nextFollow) {
+                return false
+            }
+            val next = cur.copy(
+                activeProfile = profile,
+                autoFollowNetwork = nextFollow,
+            )
+            _state.value = next
+            persistState(next)
+            return true
+        }
+    }
+
+    fun setAutoFollowNetwork(enabled: Boolean, currentDetected: NetworkProfile? = null) {
+        synchronized(lock) {
+            val cur = _state.value
+            val nextProfile = if (enabled && currentDetected != null) currentDetected else cur.activeProfile
+            val next = cur.copy(
+                activeProfile = nextProfile,
+                autoFollowNetwork = enabled,
             )
             _state.value = next
             persistState(next)
         }
     }
 
+    fun markStarted(profile: NetworkProfile, reason: String) {
+        synchronized(lock) {
+            val cur = _state.value
+            val updatedProfile = cur.profileState(profile).copy(
+                lastStartedAtMs = System.currentTimeMillis(),
+                lastReason = reason,
+            )
+            val next = cur.withProfile(updatedProfile).copy(activeProfile = profile)
+            _state.value = next
+            persistState(next)
+        }
+    }
+
     fun commitRoundSuccess(
+        profile: NetworkProfile,
         bestRow: CfstResultRow,
         rows: List<CfstResultRow>,
         roundType: String,
@@ -161,8 +295,9 @@ class StateRepository(private val context: Context) {
     ): List<String> {
         synchronized(lock) {
             val now = System.currentTimeMillis()
-            val updatedSeeds = refreshSeedsLocked(performers, seedCapacity)
-            val next = _state.value.copy(
+            val updatedSeeds = refreshSeedsLocked(profile, performers, seedCapacity)
+            val cur = _state.value
+            val updatedProfile = cur.profileState(profile).copy(
                 bestIp = bestRow.ip,
                 bestLatency = bestRow.latencyMs,
                 bestSpeed = bestRow.speedMb,
@@ -174,27 +309,31 @@ class StateRepository(private val context: Context) {
                 seeds = updatedSeeds,
                 resultRows = rows,
             )
+            val next = cur.withProfile(updatedProfile).copy(activeProfile = profile)
             _state.value = next
             persistState(next)
             return updatedSeeds
         }
     }
 
-    fun commitRoundFailure(error: String) {
+    fun commitRoundFailure(profile: NetworkProfile, error: String) {
         synchronized(lock) {
-            val next = _state.value.copy(
+            val cur = _state.value
+            val updatedProfile = cur.profileState(profile).copy(
                 lastFinishedAtMs = System.currentTimeMillis(),
                 lastError = error,
             )
+            val next = cur.withProfile(updatedProfile)
             _state.value = next
             persistState(next)
         }
     }
 
-    fun pinManualBestIp(row: CfstResultRow) {
+    fun pinManualBestIp(profile: NetworkProfile, row: CfstResultRow) {
         synchronized(lock) {
             val now = System.currentTimeMillis()
-            val next = _state.value.copy(
+            val cur = _state.value
+            val updatedProfile = cur.profileState(profile).copy(
                 bestIp = row.ip,
                 bestLatency = row.latencyMs,
                 bestSpeed = row.speedMb,
@@ -203,6 +342,7 @@ class StateRepository(private val context: Context) {
                 lastRound = "manual",
                 lastError = "",
             )
+            val next = cur.withProfile(updatedProfile).copy(activeProfile = profile)
             _state.value = next
             persistState(next)
         }
@@ -217,10 +357,12 @@ class StateRepository(private val context: Context) {
         }
     }
 
-    fun clearSeeds() {
+    fun clearSeeds(profile: NetworkProfile) {
         synchronized(lock) {
-            saveSeedsLocked(emptyList())
-            _state.value = _state.value.copy(seeds = emptyList())
+            saveSeedsLocked(profile, emptyList())
+            val cur = _state.value
+            val updated = cur.profileState(profile).copy(seeds = emptyList())
+            _state.value = cur.withProfile(updated)
         }
     }
 
@@ -233,7 +375,7 @@ class StateRepository(private val context: Context) {
         }
     }
 
-    fun readResultRows(file: File = resultFile): List<CfstResultRow> {
+    fun readResultRows(file: File): List<CfstResultRow> {
         if (!file.exists()) return emptyList()
         val rows = mutableListOf<CfstResultRow>()
         try {
@@ -261,10 +403,11 @@ class StateRepository(private val context: Context) {
         return rows
     }
 
-    fun loadSeeds(): List<String> {
-        if (!seedFile.exists()) return emptyList()
+    fun loadSeeds(profile: NetworkProfile): List<String> {
+        val file = seedFile(profile)
+        if (!file.exists()) return emptyList()
         return runCatching {
-            seedFile.readLines(Charsets.UTF_8)
+            file.readLines(Charsets.UTF_8)
                 .map { it.trim() }
                 .filter { IPV4_REGEX.matches(it) }
                 .distinct()
@@ -279,49 +422,63 @@ class StateRepository(private val context: Context) {
         }.getOrDefault(0)
     }
 
-    /** 按「先进先出」维护种子池，与 server.py _refresh_seeds 保持一致 */
-    private fun refreshSeedsLocked(performers: List<String>, capacity: Int): List<String> {
+    private fun refreshSeedsLocked(profile: NetworkProfile, performers: List<String>, capacity: Int): List<String> {
         if (capacity <= 0) {
-            saveSeedsLocked(emptyList())
+            saveSeedsLocked(profile, emptyList())
             return emptyList()
         }
-        val existing = loadSeeds()
+        val existing = loadSeeds(profile)
         val perfSet = performers.toSet()
         val rest = existing.filterNot { it in perfSet }
         val merged = (rest + performers.distinct()).takeLast(capacity)
         if (merged != existing) {
-            saveSeedsLocked(merged)
+            saveSeedsLocked(profile, merged)
         }
         return merged
     }
 
-    private fun saveSeedsLocked(seeds: List<String>) {
+    private fun saveSeedsLocked(profile: NetworkProfile, seeds: List<String>) {
         try {
-            val tmp = File(workDir, "seed_ips.txt.tmp")
+            val target = seedFile(profile)
+            val tmp = File(workDir, "${target.name}.tmp")
             val content = if (seeds.isEmpty()) "" else seeds.joinToString("\n") + "\n"
             tmp.writeText(content)
-            tmp.renameTo(seedFile)
+            tmp.renameTo(target)
         } catch (_: Exception) {
         }
     }
 
+    private fun OptimizeState.withProfile(p: ProfileOptimizeState): OptimizeState = when (p.profile) {
+        NetworkProfile.WIFI -> copy(wifi = p)
+        NetworkProfile.CELLULAR -> copy(cellular = p)
+    }
+
     private fun persistState(s: OptimizeState) {
         try {
-            val obj = JSONObject().apply {
-                put("best_ip", s.bestIp)
-                put("updated_at_ms", s.updatedAtMs)
-                put("last_started_at_ms", s.lastStartedAtMs)
-                put("last_finished_at_ms", s.lastFinishedAtMs)
-                put("last_error", s.lastError)
-                put("last_round", s.lastRound)
-                put("last_reason", s.lastReason)
-                put("fetch_method", s.fetchMethod)
+            fun profileToJson(p: ProfileOptimizeState) = JSONObject().apply {
+                put("best_ip", p.bestIp)
+                put("updated_at_ms", p.updatedAtMs)
+                put("last_started_at_ms", p.lastStartedAtMs)
+                put("last_finished_at_ms", p.lastFinishedAtMs)
+                put("last_error", p.lastError)
+                put("last_round", p.lastRound)
+                put("last_reason", p.lastReason)
             }
-            val tmp = File(workDir, "state.json.tmp")
-            tmp.writeText(obj.toString(2))
-            tmp.renameTo(stateFile)
+            val root = JSONObject().apply {
+                put("active_profile", s.activeProfile.id)
+                put("auto_follow_network", s.autoFollowNetwork)
+                put("fetch_method", s.fetchMethod)
+                put("profiles", JSONObject().apply {
+                    put(NetworkProfile.WIFI.id, profileToJson(s.wifi))
+                    put(NetworkProfile.CELLULAR.id, profileToJson(s.cellular))
+                })
+            }
+            val tmp = File(workDir, "profiles_state.json.tmp")
+            tmp.writeText(root.toString(2))
+            tmp.renameTo(profilesStateFile)
 
-            bestIpFile.writeText(if (s.bestIp.isNotEmpty()) "${s.bestIp}\n" else "")
+            bestIpFile(NetworkProfile.WIFI).writeText(if (s.wifi.bestIp.isNotEmpty()) "${s.wifi.bestIp}\n" else "")
+            bestIpFile(NetworkProfile.CELLULAR).writeText(if (s.cellular.bestIp.isNotEmpty()) "${s.cellular.bestIp}\n" else "")
         } catch (_: Exception) {
         }
     }

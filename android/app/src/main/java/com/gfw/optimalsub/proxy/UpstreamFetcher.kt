@@ -4,6 +4,7 @@ import com.gfw.optimalsub.core.AppConfig
 import com.gfw.optimalsub.core.ConfigRepository
 import com.gfw.optimalsub.core.LogCategory
 import com.gfw.optimalsub.core.LogRepository
+import com.gfw.optimalsub.core.NetworkProfile
 import com.gfw.optimalsub.core.StateRepository
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -48,7 +49,7 @@ class UpstreamFetcher(
         }
     }
 
-    fun fetch(userAgent: String): UpstreamResponse {
+    fun fetch(userAgent: String, profile: NetworkProfile = stateRepo.current.activeProfile): UpstreamResponse {
         val cfg = configRepo.current
         val subUrl = cfg.subUrl.trim()
         if (subUrl.isEmpty()) {
@@ -76,7 +77,7 @@ class UpstreamFetcher(
             for (method in order) {
                 try {
                     val result = when (method) {
-                        METHOD_CF_IP -> fetchViaCfIp(cfg, userAgent)
+                        METHOD_CF_IP -> fetchViaCfIp(cfg, userAgent, profile)
                         METHOD_PROXY -> fetchViaProxy(cfg, userAgent)
                         else -> fetchDirect(cfg, userAgent)
                     }
@@ -114,8 +115,11 @@ class UpstreamFetcher(
         return order
     }
 
-    private fun fetchViaCfIp(cfg: AppConfig, userAgent: String): UpstreamResponse {
-        val edgeIp = stateRepo.current.bestIp.ifEmpty { cfg.effectiveOrigIp }
+    private fun fetchViaCfIp(cfg: AppConfig, userAgent: String, profile: NetworkProfile): UpstreamResponse {
+        val state = stateRepo.current
+        val edgeIp = state.profileState(profile).bestIp
+            .ifEmpty { state.bestIp }
+            .ifEmpty { cfg.effectiveOrigIp }
         if (edgeIp.isEmpty()) {
             throw RuntimeException("无可用 CF 边缘 IP（尚未测速且未解析出原 IP）")
         }
