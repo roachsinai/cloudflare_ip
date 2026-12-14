@@ -30,22 +30,26 @@ import kotlinx.coroutines.launch
  * 当测速空闲且本地服务关闭时自动退出，平时零后台耗电。
  */
 class OptimalSubService : Service() {
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var optimizeJob: Job? = null
     private var progressObserverJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var isForegroundStarted = false
 
     private val app: OptimalSubApp
         get() = application as OptimalSubApp
 
     override fun onCreate() {
         super.onCreate()
+        isServiceAlive = true
         createNotificationChannel()
+        // 必须在 onCreate / onStartCommand 最早时机立即进入前台，防止 Android 12+ / 16 抛出 ForegroundServiceDidNotStartInTimeException
+        ensureForeground(buildNotification("CF 优选订阅", "服务准备中..."))
         observeProgress()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        ensureForeground(buildNotification("服务运行中", "等待操作"))
+        ensureForeground(buildNotification("CF 优选订阅", "正在处理任务..."))
 
         when (intent?.action) {
             ACTION_START_OPTIMIZE -> {
@@ -67,6 +71,10 @@ class OptimalSubService : Service() {
                 app.localSubServer.stop()
                 refreshNotificationAndLifecycle()
             }
+
+            else -> {
+                refreshNotificationAndLifecycle()
+            }
         }
         return START_NOT_STICKY
     }
@@ -77,14 +85,21 @@ class OptimalSubService : Service() {
         releaseWakeLock()
         progressObserverJob?.cancel()
         serviceScope.cancel()
+        isForegroundStarted = false
+        isServiceAlive = false
         super.onDestroy()
     }
 
     private fun startOptimization(forceFull: Boolean, autoStartServer: Boolean) {
-        if (optimizeJob?.isActive == true) {
+        if (optimizeJob?.isActive == true || app.cfstRunner.isRunning) {
             app.logRepo.warn(LogCategory.SYSTEM, "已有优选任务在运行中")
             return
         }
+        updateNotification(
+            title = "正在优选 Cloudflare IP",
+            text = "初始化测速环境...",
+            showStopOptimize = true,
+        )
         optimizeJob = serviceScope.launch {
             acquireWakeLock()
             try {
@@ -94,6 +109,7 @@ class OptimalSubService : Service() {
                 }
             } finally {
                 releaseWakeLock()
+                optimizeJob = null
                 refreshNotificationAndLifecycle()
             }
         }
@@ -102,6 +118,7 @@ class OptimalSubService : Service() {
     private fun observeProgress() {
         progressObserverJob = serviceScope.launch {
             app.cfstRunner.progress.collectLatest { p ->
+                // 仅在测速运行中更新进度通知；不在初始 IDLE 状态触发 stopSelf()，避免抢在 onStartCommand 之前停掉服务
                 if (p.running) {
                     val content = if (p.detailText.isNotEmpty()) p.detailText else "正在测速..."
                     updateNotification(
@@ -111,18 +128,19 @@ class OptimalSubService : Service() {
                         max = p.total,
                         showStopOptimize = true,
                     )
-                } else {
-                    refreshNotificationAndLifecycle()
                 }
             }
         }
     }
 
     private fun refreshNotificationAndLifecycle() {
-        val testing = app.cfstRunner.isRunning
+        val testing = (optimizeJob?.isActive == true) || app.cfstRunner.isRunning
         val serving = app.localSubServer.isRunning
         if (!testing && !serving) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            if (isForegroundStarted) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                isForegroundStarted = false
+            }
             stopSelf()
             return
         }
@@ -138,6 +156,7 @@ class OptimalSubService : Service() {
     }
 
     private fun ensureForeground(notification: Notification) {
+        if (isForegroundStarted) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -147,6 +166,7 @@ class OptimalSubService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        isForegroundStarted = true
     }
 
     private fun updateNotification(
@@ -156,8 +176,13 @@ class OptimalSubService : Service() {
         max: Int = 0,
         showStopOptimize: Boolean = false,
     ) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(title, text, progress, max, showStopOptimize))
+        val notification = buildNotification(title, text, progress, max, showStopOptimize)
+        if (!isForegroundStarted) {
+            ensureForeground(notification)
+        } else {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, notification)
+        }
     }
 
     private fun buildNotification(
@@ -250,6 +275,9 @@ class OptimalSubService : Service() {
         const val EXTRA_FORCE_FULL = "force_full"
         const val EXTRA_AUTO_START_SERVER = "auto_start_server"
 
+        @Volatile
+        private var isServiceAlive = false
+
         fun startOptimize(context: Context, forceFull: Boolean = false, autoStartServer: Boolean = true) {
             val intent = Intent(context, OptimalSubService::class.java).apply {
                 action = ACTION_START_OPTIMIZE
@@ -260,10 +288,8 @@ class OptimalSubService : Service() {
         }
 
         fun stopOptimize(context: Context) {
-            val intent = Intent(context, OptimalSubService::class.java).apply {
-                action = ACTION_STOP_OPTIMIZE
-            }
-            context.startService(intent)
+            val app = context.applicationContext as? OptimalSubApp
+            app?.cfstRunner?.cancel()
         }
 
         fun startLocalServer(context: Context) {
@@ -274,10 +300,13 @@ class OptimalSubService : Service() {
         }
 
         fun stopLocalServer(context: Context) {
+            val app = context.applicationContext as? OptimalSubApp
+            app?.localSubServer?.stop()
+            if (!isServiceAlive) return
             val intent = Intent(context, OptimalSubService::class.java).apply {
                 action = ACTION_STOP_SERVER
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
     }
 }
