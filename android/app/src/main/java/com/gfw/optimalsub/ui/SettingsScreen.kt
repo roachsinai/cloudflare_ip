@@ -96,7 +96,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "原节点 IP: ${liveParsed.autoOrigIp ?: "未识别"}   ·   节点端口: ${liveParsed.autoProxyPort ?: "默认 443"}",
+                            text = "原节点 IP: ${liveParsed.autoOrigIp ?: "未识别（需下方手动填写）"}   ·   节点端口: ${liveParsed.autoProxyPort ?: "默认 443"}",
                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         )
                         Text(
@@ -110,9 +110,10 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     OutlinedTextField(
                         value = origIpOverride,
                         onValueChange = { origIpOverride = it },
-                        label = { Text("原 IP 覆盖（可选）") },
+                        label = { Text("要替换的原地址（IP/域名）") },
+                        placeholder = { Text("如 1.2.3.4 或原 server") },
                         singleLine = true,
-                        modifier = Modifier.weight(1.2f),
+                        modifier = Modifier.weight(1.3f),
                     )
                     OutlinedTextField(
                         value = serverPort,
@@ -120,9 +121,14 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         label = { Text("本地端口") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(0.8f),
+                        modifier = Modifier.weight(0.7f),
                     )
                 }
+                Text(
+                    text = "说明：/sub 会把上游订阅 YAML 里这个「原地址」全部替换成最新优选 IP；若上方已自动识别出原节点 IP，此处可留空。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(

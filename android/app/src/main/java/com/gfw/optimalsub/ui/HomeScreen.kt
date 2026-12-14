@@ -95,6 +95,7 @@ fun HomeScreen(viewModel: MainViewModel) {
     val server by viewModel.serverStatus.collectAsState()
     val logs by viewModel.logs.collectAsState()
     val pendingDialog by viewModel.pendingVpnDialog.collectAsState()
+    val pendingMismatchDialog by viewModel.pendingNetworkMismatchDialog.collectAsState()
     val waitingVpnStop by viewModel.waitingVpnStop.collectAsState()
 
     var selectedFilter by remember { mutableStateOf(LogFilter.ALL) }
@@ -114,6 +115,33 @@ fun HomeScreen(viewModel: MainViewModel) {
         if (filteredLogs.isNotEmpty()) {
             listState.animateScrollToItem(filteredLogs.lastIndex)
         }
+    }
+
+    if (pendingMismatchDialog != null) {
+        val selectedLabel = optState.activeProfile.label
+        val physicalLabel = net.detectedProfile.label
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissNetworkMismatchDialog() },
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFF59E0B)) },
+            title = { Text("当前网络与选中档案不一致") },
+            text = {
+                Text(
+                    "界面选中的是【$selectedLabel】档案，但手机当前实际连接的是【$physicalLabel】。\n\n" +
+                        "• 如需优选【$selectedLabel】，请先在系统状态栏切换手机网络（如关闭 Wi-Fi 改用流量）后再测。\n" +
+                        "• 如要直接测试当前网络，结果将写入【$physicalLabel】档案。"
+                )
+            },
+            confirmButton = {
+                Button(onClick = { viewModel.confirmOptimizeCurrentPhysicalNetwork() }) {
+                    Text("继续测【$physicalLabel】")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissNetworkMismatchDialog() }) {
+                    Text("先去切换网络")
+                }
+            },
+        )
     }
 
     if (pendingDialog != null) {
@@ -373,7 +401,10 @@ fun HomeScreen(viewModel: MainViewModel) {
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (waitingVpnStop) "等待停用 Clash..." else "开始优选")
+                        Text(
+                            text = if (waitingVpnStop) "等待停用 Clash..." else "开始优选 (${net.detectedProfile.label})",
+                            maxLines = 1,
+                        )
                     }
                     OutlinedButton(
                         onClick = { viewModel.requestOptimize(forceFull = true) },

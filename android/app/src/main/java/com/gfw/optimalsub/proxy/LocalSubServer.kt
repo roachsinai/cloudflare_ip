@@ -212,8 +212,22 @@ class LocalSubServer(
                 bodyBytes = bodyText.replace(origIp, bestIp).toByteArray(StandardCharsets.UTF_8)
                 replaced = true
             } else {
-                logRepo.warn(LogCategory.SUB, "上游订阅内容中未找到原始 IP $origIp，未执行替换")
+                logRepo.warn(LogCategory.SUB, "上游订阅内容中未找到原服务器地址 $origIp，未执行替换")
             }
+        } else if (bestIp.isNotEmpty() && origIp.isEmpty()) {
+            val bodyText = String(bodyBytes, StandardCharsets.UTF_8)
+            val detected = YAML_SERVER_REGEX.findAll(bodyText)
+                .map { it.groupValues[1].trim() }
+                .filter { it.isNotEmpty() && it != "127.0.0.1" && it != "localhost" }
+                .distinct()
+                .take(4)
+                .toList()
+            val hint = if (detected.isNotEmpty()) {
+                "；订阅内探测到节点 server: ${detected.joinToString(", ")}，可到「设置 → 要替换的原服务器地址」填入"
+            } else {
+                "；请到「设置 → 要替换的原服务器地址」手动填写原节点 IP/域名"
+            }
+            logRepo.warn(LogCategory.SUB, "未识别到原服务器地址，本次透传未替换$hint")
         }
 
         val extraHeaders = linkedMapOf<String, String>()
@@ -401,6 +415,7 @@ class LocalSubServer(
     }
 
     companion object {
+        private val YAML_SERVER_REGEX = Regex("""\bserver:\s*['"]?([A-Za-z0-9._-]+)['"]?""")
         private val FORWARD_HEADERS = listOf(
             "subscription-userinfo",
             "content-disposition",

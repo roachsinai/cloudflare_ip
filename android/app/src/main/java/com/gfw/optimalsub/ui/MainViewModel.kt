@@ -34,6 +34,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingVpnDialog = MutableStateFlow<PendingOptimizeRequest?>(null)
     val pendingVpnDialog: StateFlow<PendingOptimizeRequest?> = _pendingVpnDialog.asStateFlow()
 
+    private val _pendingNetworkMismatchDialog = MutableStateFlow<PendingOptimizeRequest?>(null)
+    val pendingNetworkMismatchDialog: StateFlow<PendingOptimizeRequest?> = _pendingNetworkMismatchDialog.asStateFlow()
+
     private val _updatingIpRanges = MutableStateFlow(false)
     val updatingIpRanges: StateFlow<Boolean> = _updatingIpRanges.asStateFlow()
 
@@ -49,6 +52,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 用户点击「开始优选」或「强制全量」 */
     fun requestOptimize(forceFull: Boolean) {
+        app.networkMonitor.refresh()
+        val net = app.networkMonitor.inspectNow()
+        if (!net.hasNetwork) {
+            app.logRepo.error(LogCategory.NETWORK, "当前无网络连接，无法测速")
+            return
+        }
+        val selectedProfile = app.stateRepo.current.activeProfile
+        if (selectedProfile != net.detectedProfile) {
+            _pendingNetworkMismatchDialog.value = PendingOptimizeRequest(forceFull = forceFull)
+            return
+        }
+        proceedAfterMismatchCheck(forceFull)
+    }
+
+    fun dismissNetworkMismatchDialog() {
+        _pendingNetworkMismatchDialog.value = null
+    }
+
+    fun confirmOptimizeCurrentPhysicalNetwork() {
+        val req = _pendingNetworkMismatchDialog.value ?: return
+        _pendingNetworkMismatchDialog.value = null
+        proceedAfterMismatchCheck(req.forceFull)
+    }
+
+    private fun proceedAfterMismatchCheck(forceFull: Boolean) {
         app.networkMonitor.refresh()
         val net = app.networkMonitor.inspectNow()
         if (net.vpnStatus == VpnStatus.ROUTED_THROUGH_VPN) {

@@ -331,63 +331,78 @@ class CfstRunner(
         var lastLoggedBucket = -1
         var lastErrorLine = ""
 
+        fun handleProgressInSlice(slice: String, phase: TestPhase) {
+            val latestProgress = PROGRESS_REGEX.findAll(slice).lastOrNull() ?: return
+            val cur = latestProgress.groupValues[1].toIntOrNull() ?: 0
+            val tot = latestProgress.groupValues[2].toIntOrNull() ?: 0
+            val avail = latestProgress.groupValues.getOrNull(3)?.toIntOrNull()
+            val detail = if (avail != null) "$cur / $tot · 可用 $avail" else "$cur / $tot"
+            _progress.value = CfstProgress(
+                running = true,
+                targetProfile = targetProfile,
+                phase = phase,
+                current = cur,
+                total = tot,
+                available = avail,
+                detailText = detail,
+            )
+
+            if (tot > 0) {
+                val isDownload = phase == TestPhase.SEED_DOWNLOAD || phase == TestPhase.FULL_DOWNLOAD
+                if (isDownload) {
+                    if (cur > 0 && cur > lastLoggedBucket) {
+                        lastLoggedBucket = cur
+                        logRepo.info(LogCategory.CFST, "${phase.label}: $cur / $tot")
+                    }
+                } else {
+                    val pct = (cur * 100) / tot
+                    val bucket = (pct / 25) * 25
+                    if (bucket >= 25 && bucket > lastLoggedBucket) {
+                        lastLoggedBucket = bucket
+                        val availTxt = avail?.let { "，可用 $it" }.orEmpty()
+                        logRepo.info(LogCategory.CFST, "${phase.label}: $cur / $tot ($pct%$availTxt)")
+                    }
+                }
+            }
+        }
+
         fun processSegment(raw: String) {
             val cleaned = ANSI_REGEX.replace(raw, "").trim()
             if (cleaned.isEmpty()) return
 
-            // 1. 提取阶段提示（只截取干净的阶段头，避免混入前置进度条）
-            PHASE_BANNER_REGEX.findAll(cleaned).forEach { match ->
-                val banner = match.value.trim()
-                val newPhase = when {
-                    banner.startsWith("开始延迟测速") -> if (isSeedRound) TestPhase.SEED_LATENCY else TestPhase.FULL_LATENCY
-                    banner.startsWith("开始下载测速") -> if (isSeedRound) TestPhase.SEED_DOWNLOAD else TestPhase.FULL_DOWNLOAD
-                    else -> currentPhase
+            // 按出现顺序分段处理，避免延迟收尾 5955/5955 被错算到紧随其后的下载阶段
+            val banners = PHASE_BANNER_REGEX.findAll(cleaned).toList()
+            if (banners.isNotEmpty()) {
+                var cursor = 0
+                for (match in banners) {
+                    if (match.range.first > cursor) {
+                        handleProgressInSlice(cleaned.substring(cursor, match.range.first), currentPhase)
+                    }
+                    val banner = match.value.trim()
+                    val newPhase = when {
+                        banner.startsWith("开始延迟测速") -> if (isSeedRound) TestPhase.SEED_LATENCY else TestPhase.FULL_LATENCY
+                        banner.startsWith("开始下载测速") -> if (isSeedRound) TestPhase.SEED_DOWNLOAD else TestPhase.FULL_DOWNLOAD
+                        else -> currentPhase
+                    }
+                    currentPhase = newPhase
+                    lastLoggedBucket = -1
+                    _progress.value = CfstProgress(
+                        running = true,
+                        targetProfile = targetProfile,
+                        phase = newPhase,
+                        detailText = banner,
+                    )
+                    logRepo.info(LogCategory.CFST, banner)
+                    cursor = match.range.last + 1
                 }
-                currentPhase = newPhase
-                lastLoggedBucket = -1
-                _progress.value = CfstProgress(
-                    running = true,
-                    targetProfile = targetProfile,
-                    phase = newPhase,
-                    detailText = banner,
-                )
-                logRepo.info(LogCategory.CFST, banner)
+                if (cursor < cleaned.length) {
+                    handleProgressInSlice(cleaned.substring(cursor), currentPhase)
+                }
+                return
             }
 
-            // 2. 提取该片段中最新的进度数值（cfst 管道模式下可能连着输出多帧进度）
-            val latestProgress = PROGRESS_REGEX.findAll(cleaned).lastOrNull()
-            if (latestProgress != null) {
-                val cur = latestProgress.groupValues[1].toIntOrNull() ?: 0
-                val tot = latestProgress.groupValues[2].toIntOrNull() ?: 0
-                val avail = latestProgress.groupValues.getOrNull(3)?.toIntOrNull()
-                val detail = if (avail != null) "$cur / $tot · 可用 $avail" else "$cur / $tot"
-                _progress.value = CfstProgress(
-                    running = true,
-                    targetProfile = targetProfile,
-                    phase = currentPhase,
-                    current = cur,
-                    total = tot,
-                    available = avail,
-                    detailText = detail,
-                )
-
-                if (tot > 0) {
-                    val isDownload = currentPhase == TestPhase.SEED_DOWNLOAD || currentPhase == TestPhase.FULL_DOWNLOAD
-                    if (isDownload) {
-                        if (cur > 0 && cur > lastLoggedBucket) {
-                            lastLoggedBucket = cur
-                            logRepo.info(LogCategory.CFST, "${currentPhase.label}: $cur / $tot")
-                        }
-                    } else {
-                        val pct = (cur * 100) / tot
-                        val bucket = (pct / 25) * 25
-                        if (bucket >= 25 && bucket > lastLoggedBucket) {
-                            lastLoggedBucket = bucket
-                            val availTxt = avail?.let { "，可用 $it" }.orEmpty()
-                            logRepo.info(LogCategory.CFST, "${currentPhase.label}: $cur / $tot ($pct%$availTxt)")
-                        }
-                    }
-                }
+            if (PROGRESS_REGEX.containsMatchIn(cleaned)) {
+                handleProgressInSlice(cleaned, currentPhase)
                 return
             }
 
@@ -416,10 +431,18 @@ class CfstRunner(
                             }
                         } else {
                             buf.append(ch)
-                            // cfst 管道输出进度条时可能不含 \r/\n，满 220 字符即切段解析，实现实时进度条更新
-                            if (buf.length >= 220) {
-                                processSegment(buf.toString())
-                                buf.setLength(0)
+                            // 仅在不在「开始...测速（...）」半句中、且缓冲区达到一定长度时切分，避免截断中文阶段提示
+                            val str = if (buf.length >= 260) buf.toString() else null
+                            if (str != null) {
+                                val bannerStart = str.lastIndexOf("开始")
+                                val incompleteBanner = bannerStart >= 0 &&
+                                    !str.substring(bannerStart).contains('）') &&
+                                    !str.substring(bannerStart).contains(')') &&
+                                    buf.length < 512
+                                if (!incompleteBanner) {
+                                    processSegment(str)
+                                    buf.setLength(0)
+                                }
                             }
                         }
                     }
@@ -500,7 +523,7 @@ class CfstRunner(
         private const val CF_IPV4_URL = "https://www.cloudflare.com/ips-v4"
         private const val RUN_TIMEOUT_MIN = 20L
         private val ANSI_REGEX = Regex("""\u001B\[[0-9;]*[A-Za-z]""")
-        private val PHASE_BANNER_REGEX = Regex("""开始(?:延迟|下载)测速[^\r\n\[]*""")
+        private val PHASE_BANNER_REGEX = Regex("""开始(?:延迟|下载)测速[（(][^）)\r\n]*[）)]""")
         private val PROGRESS_REGEX = Regex("""(\d+)\s*/\s*(\d+)\s*\[[^\]]*](?:\s*可用:\s*(\d+))?""")
     }
 }
