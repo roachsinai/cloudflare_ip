@@ -268,6 +268,8 @@ EXTRA_ARGS = shlex.split(env_str("cfst_extra_args"))
 SEED_COUNT = max(0, env_int("seed_count", 10))          # 容量，0 = 禁用（总是全量）
 SEED_MAX_LATENCY = env_int("seed_max_latency_ms", 400)  # 种子轮达标：平均延迟上限 ms
 SEED_MIN_SPEED = env_float("seed_min_speed_mb", 2.0)    # 种子轮达标：下载速度下限 MB/s
+SEED_MAX_LOSS = max(0.0, min(1.0, env_float("seed_max_loss_rate", 0.0)))   # 种子轮/入池丢包率上限（0.0 = 零丢包）
+MAX_LOSS = max(0.0, min(1.0, env_float("max_loss_rate", 0.25)))            # 全量轮丢包率上限（0.25 = 4 包最多丢 1 包）
 PYTHON_EXE = env_str("python_exe")           # 可选，仅 Windows：指定虚拟环境 python（不设则用当前解释器）
 UPSTREAM_CACHE = max(0, env_int("upstream_cache_seconds", 60))
 PROFILE_UPDATE_HOURS = env_int("profile_update_hours", 1)
@@ -378,7 +380,8 @@ def refresh_ip_list():
 
 def _cfst_command(seed_ips=None):
     """构造 cfst 命令。传入 seed_ips 时为种子轮：只测种子池，
-    并以延迟/速度门槛过滤（-tl/-sl），输出即达标 IP。"""
+    并以延迟/速度/丢包门槛过滤（-tl/-sl/-tlr），输出即达标 IP；
+    全量轮同样施加 -tlr 丢包上限，避免高丢包 IP 占用下载测速名额。"""
     cmd = [
         CFST_BIN,
         "-t", "4",       # 延迟测速次数
@@ -390,14 +393,44 @@ def _cfst_command(seed_ips=None):
     ]
     if seed_ips:
         cmd += ["-ip", ",".join(seed_ips),
-                "-tl", str(SEED_MAX_LATENCY), "-sl", str(SEED_MIN_SPEED)]
-    elif os.path.exists(IP_LIST_FILE):
-        cmd += ["-f", IP_LIST_FILE]
+                "-tl", str(SEED_MAX_LATENCY), "-sl", str(SEED_MIN_SPEED),
+                "-tlr", str(SEED_MAX_LOSS)]
+    else:
+        if os.path.exists(IP_LIST_FILE):
+            cmd += ["-f", IP_LIST_FILE]
+        cmd += ["-tlr", str(MAX_LOSS)]
     return cmd + EXTRA_ARGS
 
 
+def _speed_value(item):
+    try:
+        return float(item.get("speed") or 0)
+    except ValueError:
+        return 0.0
+
+
+def _loss_value(item):
+    try:
+        return max(0.0, min(1.0, float(item.get("loss") or 0)))
+    except ValueError:
+        return 1.0
+
+
+def _latency_value(item):
+    try:
+        return float(item.get("latency") or 99999)
+    except ValueError:
+        return 99999.0
+
+
+def _effective_speed(item):
+    """综合有效速度 = 下载速度 * (1 - 丢包率)^2，对丢包施加平方级惩罚。"""
+    loss = _loss_value(item)
+    return _speed_value(item) * ((1.0 - loss) ** 2)
+
+
 def _read_result_rows():
-    """解析最近一个完整轮次的 result.csv（cfst 已按下载速度降序排列）。"""
+    """解析最近一个完整轮次的 result.csv，按综合有效速度（含丢包惩罚）重排。"""
     try:
         with open(RESULT_FILE, encoding="utf-8-sig") as f:
             raw = [r for r in csv.reader(f)
@@ -410,24 +443,26 @@ def _read_result_rows():
     for row in raw:
         cells = [c.strip() for c in row] + [""] * len(keys)
         rows.append(dict(zip(keys, cells[:len(keys)])))
+    # 有下载速度的按有效速度降序（同分比丢包、再比延迟）；未测下载的排在后面按丢包/延迟升序
+    rows.sort(key=lambda r: (
+        0 if _speed_value(r) > 0 else 1,
+        -_effective_speed(r),
+        _loss_value(r),
+        _latency_value(r),
+    ))
     return rows
 
 
 def _format_result_row(item):
-    return "%s  延迟 %s ms  速度 %s MB/s  丢包 %s  %s" % (
+    loss = _loss_value(item)
+    eff = "  有效 %.2f" % _effective_speed(item) if (loss > 0 and _speed_value(item) > 0) else ""
+    return "%s  延迟 %s ms  速度 %s MB/s  丢包 %s%s  %s" % (
         item.get("ip", "?"), item.get("latency", "-"), item.get("speed", "-"),
-        item.get("loss", "-"), item.get("region", ""))
-
-
-def _speed_value(item):
-    try:
-        return float(item.get("speed") or 0)
-    except ValueError:
-        return 0.0
+        item.get("loss", "-"), eff, item.get("region", ""))
 
 
 def _parse_best_ip():
-    """result.csv 已按下载速度降序排列，取第一行数据。"""
+    """从综合重排后的 result.csv 取第一行作为优选 IP。"""
     rows = _read_result_rows()
     if rows:
         return rows[0]["ip"], rows[:3]
@@ -466,18 +501,22 @@ def _save_seeds(seeds):
         log("保存种子池失败: %s" % e)
 
 
-def _refresh_seeds(performers):
-    """按「先进先出」维护种子池。
+def _refresh_seeds(performers, replace=False):
+    """维护种子池。
 
     performers 为本轮表现达标的 IP 列表（顺序即优劣，越靠前越优）：
-    - 已在池中的刷新为最新（移到尾部）
-    - 新 IP 追加为最新
-    - 超出容量时从头部（最老）淘汰
+    - replace=False（常规 FIFO）：已在池中的刷新为最新（移到尾部），新 IP 追加为最新，超出容量从头部淘汰
+    - replace=True（种子轮全军覆没后的换血）：直接用本轮达标的新种子重建池子，淘汰已劣化的旧种子
     返回更新后的种子池。
     """
     seeds = _load_seeds()
-    rest = [ip for ip in seeds if ip not in performers]
-    merged = (rest + list(performers))[-SEED_COUNT:] if SEED_COUNT > 0 else []
+    if SEED_COUNT <= 0:
+        merged = []
+    elif replace:
+        merged = list(dict.fromkeys(performers))[:SEED_COUNT]
+    else:
+        rest = [ip for ip in seeds if ip not in performers]
+        merged = (rest + list(performers))[-SEED_COUNT:]
     if merged != seeds:
         _save_seeds(merged)
     return merged
@@ -575,9 +614,10 @@ def _cfst_worker(reason):
               "环境: 已剥离 HTTP(S)_PROXY/ALL_PROXY/NO_PROXY（cfst 测速直连，不受系统代理影响）"]
     try:
         # ---- 第一步：种子轮（有种子时）----
-        # 只测种子池里的 IP（带 -tl/-sl 达标门槛），比全量快得多；
+        # 只测种子池里的 IP（带 -tl/-sl/-tlr 达标门槛），比全量快得多；
         # 有达标者就直接采用，本轮到此为止
         seeds = _load_seeds()
+        seed_round_failed = False
         if SEED_COUNT > 0 and seeds:
             with STATE.lock:
                 STATE.started_round = "seed"
@@ -588,15 +628,18 @@ def _cfst_worker(reason):
             except _Interrupted:
                 raise
             except _NoResult:
-                # 种子全部不达标时 cfst -tl/-sl 会过滤掉全部结果，属于正常回退信号
-                detail.append("种子轮: %d 个种子无一达标（延迟>%dms 或 速度<%sMB/s），转入全量"
-                              % (len(seeds), SEED_MAX_LATENCY, SEED_MIN_SPEED))
+                # 种子全部不达标时 cfst -tl/-sl/-tlr 会过滤掉全部结果，属于正常回退信号
+                seed_round_failed = True
+                detail.append("种子轮: %d 个种子无一达标（延迟>%dms / 速度<%sMB/s / 丢包>%s），转入全量"
+                              % (len(seeds), SEED_MAX_LATENCY, SEED_MIN_SPEED, SEED_MAX_LOSS))
                 log("种子轮未达标（%d 个种子），转入全量测速" % len(seeds))
             except Exception as e:
+                seed_round_failed = True
                 detail.append("种子轮失败（转入全量）: %s" % e)
                 log("种子轮异常（转入全量测速）: %s" % e)
             else:
-                performers = [row["ip"] for row in _read_result_rows()]
+                performers = [row["ip"] for row in _read_result_rows()
+                              if _loss_value(row) <= SEED_MAX_LOSS]
                 if performers:
                     _commit_round(best, top, detail, "seed")
                     pool = _refresh_seeds(performers)
@@ -606,8 +649,9 @@ def _cfst_worker(reason):
                         % (best, len(seeds), len(performers)))
                     _append_cfst_log("\n".join(detail))
                     return
-                detail.append("种子轮: %d 个种子无一达标（延迟>%dms 或 速度<%sMB/s），转入全量"
-                              % (len(seeds), SEED_MAX_LATENCY, SEED_MIN_SPEED))
+                seed_round_failed = True
+                detail.append("种子轮: %d 个种子无一达标（延迟>%dms / 速度<%sMB/s / 丢包>%s），转入全量"
+                              % (len(seeds), SEED_MAX_LATENCY, SEED_MIN_SPEED, SEED_MAX_LOSS))
                 log("种子轮未达标（%d 个种子），转入全量测速" % len(seeds))
 
         # ---- 第二步：全量轮（原流程） ----
@@ -617,10 +661,17 @@ def _cfst_worker(reason):
         detail.append("全量轮命令: %s" % " ".join(cmd))
         best, top = _run_cfst_process(cmd, detail)
         _commit_round(best, top, detail, "full")
-        ranked = [row["ip"] for row in _read_result_rows() if _speed_value(row) > 0]
-        pool = _refresh_seeds(ranked)
-        detail.append("种子池: 入选 %d，当前 %d 个" % (len(ranked), len(pool)))
-        log("cfst 测速完成: 优选 IP -> %s（原 IP: %s）" % (best, ORIG_IP))
+        ranked = [row["ip"] for row in _read_result_rows()
+                  if _speed_value(row) > 0 and _loss_value(row) <= SEED_MAX_LOSS]
+        pool = _refresh_seeds(ranked, replace=seed_round_failed)
+        if seed_round_failed:
+            detail.append("种子池换血: 淘汰旧失效种子，新入选 %d（丢包<=%s），当前 %d 个"
+                          % (len(ranked), SEED_MAX_LOSS, len(pool)))
+        else:
+            detail.append("种子池: 入选 %d（丢包<=%s），当前 %d 个"
+                          % (len(ranked), SEED_MAX_LOSS, len(pool)))
+        log("cfst 测速完成: 优选 IP -> %s（原 IP: %s，有效速度排序，种子池 %d 个）"
+            % (best, ORIG_IP, len(pool)))
         _append_cfst_log("\n".join(detail))
     except _Interrupted as e:
         # 服务停机时主动终止 cfst：不算故障，沿用上一轮优选结果
@@ -1035,7 +1086,7 @@ class Handler(BaseHTTPRequestHandler):
                                 escape(row.get("speed") or "-"),
                                 escape(row.get("region") or "-")))
             parts.append('</table>')
-        parts.append('<p class="meta">数据来自 optimal_ip/result.csv（按下载速度降序）· '
+        parts.append('<p class="meta">数据来自 optimal_ip/result.csv（按综合有效速度 = 速度×(1-丢包率)² 降序）· '
                      'JSON：<code>/ip?format=json</code> · 完整 CSV：<code>/result.csv</code> · '
                      '状态：<code>/status</code></p>')
         parts.append('</body></html>')
