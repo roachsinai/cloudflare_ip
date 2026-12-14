@@ -299,6 +299,7 @@ class State(object):
         self.running = False
         self.last_reason = ""
         self.last_round = ""      # 最近一轮类型：seed（种子轮命中）/ full（全量轮）
+        self.started_round = ""   # 正在进行的这一轮类型（/testing 用）
         self.proc = None           # 正在运行的 cfst 子进程
         self.stopping = False      # 服务正在停机（此时终止 cfst 属正常行为）
         self.fetch_method = ""     # 上次成功的上游拉取方式
@@ -578,6 +579,8 @@ def _cfst_worker(reason):
         # 有达标者就直接采用，本轮到此为止
         seeds = _load_seeds()
         if SEED_COUNT > 0 and seeds:
+            with STATE.lock:
+                STATE.started_round = "seed"
             cmd = _cfst_command(seed_ips=seeds)
             detail.append("种子轮命令: %s" % " ".join(cmd))
             try:
@@ -608,6 +611,8 @@ def _cfst_worker(reason):
                 log("种子轮未达标（%d 个种子），转入全量测速" % len(seeds))
 
         # ---- 第二步：全量轮（原流程） ----
+        with STATE.lock:
+            STATE.started_round = "full"
         cmd = _cfst_command()
         detail.append("全量轮命令: %s" % " ".join(cmd))
         best, top = _run_cfst_process(cmd, detail)
@@ -638,6 +643,7 @@ def _cfst_worker(reason):
     finally:
         with STATE.lock:
             STATE.running = False
+            STATE.started_round = ""
 
 
 def trigger_cfst(reason):
@@ -812,6 +818,21 @@ def fetch_upstream(user_agent):
         raise RuntimeError("所有拉取方式均失败（%s）" % last_error)
 
 
+def _round_cn(round_type):
+    """轮次类型的中文名。"""
+    return {"seed": "种子", "full": "全量"}.get(round_type or "", "")
+
+
+def _ts(epoch):
+    """时间戳 -> 本地时间字符串；无时间戳（0/None）返回空串。"""
+    if not epoch:
+        return ""
+    try:
+        return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
 # --------------------------------------------------------------------------
 # HTTP 服务
 # --------------------------------------------------------------------------
@@ -823,6 +844,7 @@ ENDPOINTS = {
     "/result.csv": "最近一轮完整测速结果",
     "/refresh": "手动强制触发一轮测速",
     "/status": "服务状态 JSON",
+    "/testing": "当前是否正在测速（含已运行时长）",
 }
 
 
@@ -880,6 +902,8 @@ class Handler(BaseHTTPRequestHandler):
                             "message": "已在后台启动新一轮测速" if started
                             else "测速正在进行或刚刚启动过，已跳过"},
                            202 if started else 200)
+            elif path == "/testing":
+                self._handle_testing()
             else:
                 self._json({"error": "not found", "endpoints": list(ENDPOINTS)}, 404)
         except BrokenPipeError:
@@ -935,8 +959,7 @@ class Handler(BaseHTTPRequestHandler):
             last_error = STATE.last_error
             round_type = STATE.last_round
         rows = _read_result_rows()
-        finished_str = (datetime.fromtimestamp(finished_at).strftime("%Y-%m-%d %H:%M:%S")
-                        if finished_at else "")
+        finished_str = _ts(finished_at)
         # 有下载速度的才是真正参与排序的 IP；其余只是通过了延迟测试
         ranked = [r for r in rows if _speed_value(r) > 0]
         if ranked:
@@ -993,7 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
         parts.append('<div class="meta">本轮完成：%s · 方式：%s · 触发：%s · 测速端口：%s · '
                      '当前优选：<b>%s</b></div>'
                      % (escape(finished_str or "无"),
-                        {"seed": "种子轮", "full": "全量轮"}.get(round_type, "—"),
+                        (_round_cn(round_type) + "轮") if _round_cn(round_type) else "—",
                         escape(reason or "无"), TEST_PORT, escape(best or "无")))
         if note:
             parts.append('<div class="meta">%s</div>' % escape(note))
@@ -1026,15 +1049,19 @@ class Handler(BaseHTTPRequestHandler):
                 "proxy_port": PROXY_PORT,
                 "test_port": TEST_PORT,
                 "running": STATE.running,
+                "current_round": STATE.started_round,
                 "last_reason": STATE.last_reason,
                 "last_round": STATE.last_round,
                 "updated_at": STATE.updated_at,
+                "updated_at_str": _ts(STATE.updated_at),
                 "last_started_at": STATE.last_started_at,
+                "last_started_at_str": _ts(STATE.last_started_at),
                 "last_finished_at": STATE.last_finished_at,
+                "last_finished_at_str": _ts(STATE.last_finished_at),
                 "last_error": STATE.last_error,
             }
         now = time.time()
-        data["best_ip_age_seconds"] = round(now - data["updated_at"]) if data["updated_at"] else None
+        data["best_ip_age_seconds"] = max(0, round(now - data["updated_at"])) if data["updated_at"] else None
         data["next_scheduled_in_seconds"] = (
             round(data["last_started_at"] + INTERVAL - now) if data["last_started_at"] else 0)
         data["interval_seconds"] = INTERVAL
@@ -1044,6 +1071,49 @@ class Handler(BaseHTTPRequestHandler):
         data["seeds"] = _load_seeds()
         data["seed_count"] = SEED_COUNT
         self._json(data)
+
+    def _handle_testing(self):
+        """当前是否正在测速：?format=text 返回一句话，便于终端/脚本快速查看。"""
+        with STATE.lock:
+            running = STATE.running
+            started = STATE.last_started_at
+            reason = STATE.last_reason
+            finished = STATE.last_finished_at
+            err = STATE.last_error
+            best = STATE.best_ip
+            round_name = STATE.started_round if running else STATE.last_round
+        elapsed = max(0, round(time.time() - started)) if (running and started) else None
+        started_str = _ts(started)
+        finished_str = _ts(finished)
+        round_cn = _round_cn(round_name)
+        fmt = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get(
+            "format", [""])[0] or "").strip().lower()
+        if fmt == "text":
+            if running:
+                stage = (round_cn + "轮") if round_cn else "准备中"
+                self._send(200, "测速进行中（%s，触发: %s，已运行 %d 秒）\n"
+                           % (stage, reason or "未知", elapsed or 0))
+            elif not finished:
+                self._send(200, "当前没有测速（尚未运行过）\n")
+            elif err:
+                self._send(200, "当前没有测速（上一轮于 %s 失败: %s）\n" % (finished_str, err))
+            else:
+                stage = (round_cn + "轮") if round_cn else "未知轮"
+                self._send(200, "当前没有测速（上一轮: %s，%s 结束）\n" % (stage, finished_str))
+            return
+        self._json({
+            "running": running,
+            "round": round_name,
+            "round_cn": round_cn,
+            "reason": reason,
+            "elapsed_seconds": elapsed,
+            "last_started_at": started,
+            "last_started_at_str": started_str,
+            "last_finished_at": finished,
+            "last_finished_at_str": finished_str,
+            "best_ip": best,
+            "last_error": err,
+        })
 
     def _serve_file(self, path, ctype):
         try:

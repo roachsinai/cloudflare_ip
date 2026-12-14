@@ -74,6 +74,7 @@ Clash Verge ──GET /sub──▶ server.py（127.0.0.1:9986）
 | `GET /best` | 纯文本当前优选 IP |
 | `GET /result.csv` | 最近一轮完整测速结果 |
 | `GET /refresh` | 手动强制触发一轮测速（忽略冷却时间） |
+| `GET /testing` | 当前是否正在测速及已运行时长（`?format=text` 返回一句话摘要） |
 
 ## 配置（.env）
 
