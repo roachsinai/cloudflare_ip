@@ -21,10 +21,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gfw.optimalsub.core.CfstResultRow
+import com.gfw.optimalsub.core.NetworkProfile
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -63,6 +67,36 @@ fun RankingScreen(viewModel: MainViewModel) {
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        // 档案切换行
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                NetworkProfile.entries.forEach { p ->
+                    val ps = optState.profileState(p)
+                    FilterChip(
+                        selected = optState.activeProfile == p,
+                        onClick = { viewModel.selectProfile(p) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (p == NetworkProfile.WIFI) Icons.Default.Wifi else Icons.Default.SignalCellularAlt,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = "${p.label}（${ps.bestIp.ifEmpty { "未测" }}）",
+                                fontSize = 12.sp,
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
         // 种子池 & IP 段维护卡片
         item {
             Card(
@@ -79,7 +113,7 @@ fun RankingScreen(viewModel: MainViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "种子池 (${optState.seeds.size}/${cfg.seedCount}) · CF IPv4 段 (${optState.ipRangeCount})",
+                            text = "${optState.activeProfile.label}种子池 (${optState.seeds.size}/${cfg.seedCount}) · CF段 (${optState.ipRangeCount})",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )

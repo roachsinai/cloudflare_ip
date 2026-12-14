@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,8 +32,11 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -68,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import com.gfw.optimalsub.core.LogCategory
 import com.gfw.optimalsub.core.LogEntry
 import com.gfw.optimalsub.core.LogLevel
+import com.gfw.optimalsub.core.NetworkProfile
 import com.gfw.optimalsub.net.VpnStatus
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -146,7 +151,7 @@ fun HomeScreen(viewModel: MainViewModel) {
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // 1. 状态总览卡片
+        // 1. 状态总览卡片（含 Wi-Fi / 移动网络 双档案切换）
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -156,6 +161,43 @@ fun HomeScreen(viewModel: MainViewModel) {
                 modifier = Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                // 双档案切换条：Wi-Fi / 移动网络 + 自动跟随网络
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ProfileSwitchTile(
+                        profile = NetworkProfile.WIFI,
+                        savedIp = optState.wifi.bestIp,
+                        selected = optState.activeProfile == NetworkProfile.WIFI,
+                        isCurrentNetwork = net.hasNetwork && net.detectedProfile == NetworkProfile.WIFI,
+                        onClick = { viewModel.selectProfile(NetworkProfile.WIFI) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    ProfileSwitchTile(
+                        profile = NetworkProfile.CELLULAR,
+                        savedIp = optState.cellular.bestIp,
+                        selected = optState.activeProfile == NetworkProfile.CELLULAR,
+                        isCurrentNetwork = net.hasNetwork && net.detectedProfile == NetworkProfile.CELLULAR,
+                        onClick = { viewModel.selectProfile(NetworkProfile.CELLULAR) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilterChip(
+                        selected = optState.autoFollowNetwork,
+                        onClick = { viewModel.setAutoFollowNetwork(!optState.autoFollowNetwork) },
+                        label = { Text("自动", fontSize = 11.sp) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Sync,
+                                contentDescription = "自动跟随网络",
+                                modifier = Modifier.size(14.dp),
+                            )
+                        },
+                        modifier = Modifier.height(42.dp),
+                    )
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -163,7 +205,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "当前优选 IP",
+                            text = "当前生效优选 IP（${optState.activeProfile.label}）",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -360,7 +402,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = progress.phase.label,
+                                text = "[${progress.targetProfile.label}] ${progress.phase.label}",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -567,4 +609,65 @@ fun copyToClipboard(context: Context, label: String, text: String) {
 
 private fun formatShortTime(tsMs: Long): String {
     return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(tsMs))
+}
+
+@Composable
+private fun ProfileSwitchTile(
+    profile: NetworkProfile,
+    savedIp: String,
+    selected: Boolean,
+    isCurrentNetwork: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    val bg = if (selected) accent.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+    val borderColor = if (selected) accent else Color.Transparent
+
+    Row(
+        modifier = modifier
+            .height(42.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = if (profile == NetworkProfile.WIFI) Icons.Default.Wifi else Icons.Default.SignalCellularAlt,
+            contentDescription = profile.label,
+            modifier = Modifier.size(16.dp),
+            tint = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(5.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = profile.label,
+                    fontSize = 12.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (selected) accent else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                )
+                if (isCurrentNetwork) {
+                    Spacer(Modifier.width(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF10B981))
+                    )
+                }
+            }
+            Text(
+                text = savedIp.ifEmpty { "未测速" },
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }

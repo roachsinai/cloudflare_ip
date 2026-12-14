@@ -8,6 +8,7 @@ import com.gfw.optimalsub.OptimalSubApp
 import com.gfw.optimalsub.core.AppConfig
 import com.gfw.optimalsub.core.CfstResultRow
 import com.gfw.optimalsub.core.LogCategory
+import com.gfw.optimalsub.core.NetworkProfile
 import com.gfw.optimalsub.net.VpnStatus
 import com.gfw.optimalsub.service.OptimalSubService
 import kotlinx.coroutines.delay
@@ -157,14 +158,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectProfile(profile: NetworkProfile) {
+        val changed = app.stateRepo.selectActiveProfile(profile, disableAutoFollow = true)
+        if (changed) {
+            val ip = app.stateRepo.current.profileState(profile).bestIp.ifEmpty { "尚未优选" }
+            app.logRepo.success(
+                LogCategory.SYSTEM,
+                "已手动切换优选档案 → 【${profile.label}】（IP: $ip），/sub 将使用该档案"
+            )
+        }
+    }
+
+    fun setAutoFollowNetwork(enabled: Boolean) {
+        val snap = app.networkMonitor.inspectNow()
+        app.stateRepo.setAutoFollowNetwork(enabled, if (snap.hasNetwork) snap.detectedProfile else null)
+        val active = app.stateRepo.current.activeProfile
+        val ip = app.stateRepo.current.bestIp.ifEmpty { "尚未优选" }
+        val mode = if (enabled) "已开启「自动跟随网络」（当前【${active.label}】IP: $ip）" else "已关闭「自动跟随网络」（保持手动切换）"
+        app.logRepo.info(LogCategory.NETWORK, mode)
+    }
+
     fun pinManualBestIp(row: CfstResultRow) {
-        app.stateRepo.pinManualBestIp(row)
-        app.logRepo.success(LogCategory.CFST, "已手动指定当前优选 IP: ${row.ip}（延迟 ${row.latencyMs}ms，速度 ${row.speedMb}MB/s）")
+        val profile = app.stateRepo.current.activeProfile
+        app.stateRepo.pinManualBestIp(profile, row)
+        app.logRepo.success(
+            LogCategory.CFST,
+            "已手动指定【${profile.label}】优选 IP: ${row.ip}（延迟 ${row.latencyMs}ms，速度 ${row.speedMb}MB/s）"
+        )
     }
 
     fun clearSeeds() {
-        app.stateRepo.clearSeeds()
-        app.logRepo.info(LogCategory.SEED, "已清空种子池（下次优选将执行全量测速）")
+        val profile = app.stateRepo.current.activeProfile
+        app.stateRepo.clearSeeds(profile)
+        app.logRepo.info(LogCategory.SEED, "已清空【${profile.label}】种子池（下次该网络优选将执行全量测速）")
     }
 
     fun clearLogs() {
