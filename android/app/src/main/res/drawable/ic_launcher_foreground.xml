@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Cloud silhouette -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M34,68h40c8.84,0 16,-7.16 16,-16 0,-8.15 -6.09,-14.88 -13.97,-15.87C73.65,27.95 66.05,22 57,22c-10.49,0 -19.09,8.1 -19.93,18.38C29.74,41.69 24,48.15 24,56c0,6.63 4.48,12 10,12z" />
+    <!-- Lightning bolt (speed optimization) -->
+    <path
+        android:fillColor="#FEF08A"
+        android:pathData="M58,34l-13,22h10l-4,20 15,-24h-10l2,-18z" />
+</vector>

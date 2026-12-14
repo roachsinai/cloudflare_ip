@@ -16,3 +16,14 @@ __pycache__/
 
 # macOS
 .DS_Store
+
+# Android 工程构建与第三方二进制产物
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/*/libcfst.so
+android/app/src/main/assets/cacert.pem
+android/*.iml
+android/app/*.iml
