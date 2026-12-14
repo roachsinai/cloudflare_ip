@@ -194,6 +194,16 @@ Windows 适配已内置在 `server.py`，无需额外配置：
   3. 启动时检测 TUN/TAP 虚拟网卡（Clash TUN 模式会在网络层全局接管流量，应用层无法绕过），
      检测到即警告——**开 TUN 期间测速结果不可信，请关闭 TUN 再用本服务**。
 
+## 在 Android 上运行
+
+仓库内 `android/` 目录提供了原生 Kotlin + Jetpack Compose 安卓 App，专为手机端 + **Clash Meta for Android** 设计：
+
+- 手动点击触发优选（无后台定时轮询），保留两步测速（种子池优先 → 自动回退全量）与前台进度保活；
+- 主界面常驻结构化实时日志（网络/VPN 状态、测速阶段进度、Top IP 摘要、`/sub` 拉取与替换回显）；
+- 内置按需启停的 `http://127.0.0.1:9986/sub` 本地订阅服务与 Clash Meta 联动（一键启/停代理、VPN 接管检测、一键导入订阅）。
+
+构建说明见 [android/README.md](android/README.md)。
+
 ## 日志与排查
 
 - 服务日志：`optimal_ip/server.log`
