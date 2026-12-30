@@ -1121,6 +1121,8 @@ class Handler(BaseHTTPRequestHandler):
         data["endpoints"] = ENDPOINTS
         data["seeds"] = _load_seeds()
         data["seed_count"] = SEED_COUNT
+        data["seed_max_loss_rate"] = SEED_MAX_LOSS
+        data["max_loss_rate"] = MAX_LOSS
         self._json(data)
 
     def _handle_testing(self):
